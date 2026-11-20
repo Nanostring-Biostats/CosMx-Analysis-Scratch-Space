@@ -23,7 +23,7 @@ markerslist_mouse_immune <- HieraType::make_markerslist(
     ),
     
     dendritic = c(
-      "Flt3", "Zbtb46", "Itgax", "H2-Ab1"
+      "Flt3", "Zbtb46", "Itgax", "Clec9a", "Xcr1"
     ),
     
     mast = c(
@@ -397,7 +397,7 @@ markerslist_mouse_cd4tminor <- HieraType::make_markerslist(
     ),
     
     cd4_tem = c(
-      "Cd44", "Cxcr3", "Il7r", "Gzmk"
+      "Cd44", "Cxcr3", "Il7r", "Ccr6"
     ),
     
     cd4_tcm = c(
@@ -405,7 +405,7 @@ markerslist_mouse_cd4tminor <- HieraType::make_markerslist(
     ),
     
     cd4_th1 = c(
-      "Tbx21", "Ifng", "Cxcr3", "Il12rb2"
+      "Tbx21", "Ifng", "Cxcr3", "Il12rb2", "Stat4"
     ),
     
     cd4_th2 = c(
