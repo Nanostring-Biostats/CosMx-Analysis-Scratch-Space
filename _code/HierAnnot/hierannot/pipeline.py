@@ -78,6 +78,8 @@ class HierAnnotPipeline:
         control_size_fallbacks: Optional[List[int]] = None,
         min_bulk_expr_for_control: Optional[float] = None,
         control_gene_exclusion_policy: Optional[ControlGeneExclusionPolicy] = None,
+        control_sampling: str = "all_in_bin",
+        control_aggregation: str = "median",
         min_markers_present: int = 2,
         min_marker_fraction: float = 0.3,
         score_threshold: float = 0.05,
@@ -96,6 +98,7 @@ class HierAnnotPipeline:
         detection_floor: Optional[float] = None,
         delta_clip_quantile: Optional[float] = None,
         branch_routing_raw_weight: float = 0.60,
+        robust_scale_floor_fraction: Optional[float] = 1.0,
         weak_raw_score_threshold: float = 0.10,
         min_branch_supported_raw_score: float = 0.0,
         min_leaf_raw_score: float = -0.2,
@@ -118,6 +121,19 @@ class HierAnnotPipeline:
 
         Main public knobs
         -----------------
+        control_sampling
+            How expression-matched control genes are chosen per marker.
+            ``"all_in_bin"`` (default) uses every eligible gene in the marker's
+            expression bin, so scores do not depend on ``random_state`` or gene
+            order. ``"random"`` samples ``control_size_fallbacks`` genes from the
+            bin using ``random_state``. In both modes, genes removed by
+            ``control_gene_exclusion_policy`` are never used as controls.
+
+        control_aggregation
+            How a marker's control genes are summarised into its background
+            level: ``"median"`` (default) or ``"mean"``. The median is robust to
+            a few highly expressed, cluster-specific genes inside a control bin.
+
         score_threshold
             Minimum branch-supported decision score required to continue routing.
 
@@ -137,6 +153,14 @@ class HierAnnotPipeline:
         branch_routing_raw_weight
             Weight of raw marker enrichment relative to sibling-specific decision
             score when computing local node evidence.
+
+        robust_scale_floor_fraction
+            Optional floor on the per-program robust scale used for the
+            cross-cluster z-score behind ``decision_score``. The floor is this
+            fraction times the median robust scale across all programs in the
+            run. Without it, narrowly expressed or few-marker programs have a
+            tiny MAD and can win sibling competition despite weaker raw
+            enrichment. Default ``1.0``; ``None`` disables the floor.
 
         weak_raw_score_threshold
             Raw-score gate threshold. Nodes below this value receive reduced
@@ -216,6 +240,12 @@ class HierAnnotPipeline:
         self.control_size_fallbacks = control_size_fallbacks
         self.min_bulk_expr_for_control = min_bulk_expr_for_control
         self.control_gene_exclusion_policy = control_gene_exclusion_policy
+        if control_sampling not in {"random", "all_in_bin"}:
+            raise ValueError(f"Unsupported control_sampling: {control_sampling}")
+        if control_aggregation not in {"mean", "median"}:
+            raise ValueError(f"Unsupported control_aggregation: {control_aggregation}")
+        self.control_sampling = control_sampling
+        self.control_aggregation = control_aggregation
         self.min_markers_present = min_markers_present
         self.min_marker_fraction = min_marker_fraction
         self.score_threshold = score_threshold
@@ -245,6 +275,9 @@ class HierAnnotPipeline:
         self.branch_support_descendant_weight = float(self.branch_child_rescue_weight)
         self.branch_support_parent_weight = float(1.0 - self.branch_child_rescue_weight)
         self.branch_routing_raw_weight = float(branch_routing_raw_weight)
+        self.robust_scale_floor_fraction = None if robust_scale_floor_fraction is None else float(robust_scale_floor_fraction)
+        if self.robust_scale_floor_fraction is not None and self.robust_scale_floor_fraction < 0.0:
+            raise ValueError("robust_scale_floor_fraction must be >= 0 or None.")
         self.weak_raw_score_threshold = float(weak_raw_score_threshold)
         self.min_branch_supported_raw_score = float(min_branch_supported_raw_score)
         self.min_leaf_raw_score = float(min_leaf_raw_score)
@@ -397,6 +430,8 @@ class HierAnnotPipeline:
             raise ValueError(f"Unsupported malignant_control_gene_exclusion_policy: {malignant_policy}")
         resolved["malignant_control_gene_exclusion_policy"] = malignant_policy
         resolved["ctrl_size"] = int(self.ctrl_size)
+        resolved["control_sampling"] = self.control_sampling
+        resolved["control_aggregation"] = self.control_aggregation
         resolved["negative_weight"] = float(self.negative_weight)
         resolved["child_marker_strategy"] = self.child_marker_strategy
         resolved["root_marker_strategy"] = self.root_marker_strategy
@@ -514,8 +549,8 @@ class HierAnnotPipeline:
             pos_genes = program.effective_markers if len(program.effective_markers) > 0 else program.canonical_markers
             neg_genes = program.negative_markers
             excluded = exclusion_sets.get(program.name, set())
-            pos_controls, pos_meta = sample_control_genes_for_markers(pos_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded)
-            neg_controls, neg_meta = sample_control_genes_for_markers(neg_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded)
+            pos_controls, pos_meta = sample_control_genes_for_markers(pos_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded, control_sampling=self.control_sampling)
+            neg_controls, neg_meta = sample_control_genes_for_markers(neg_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded, control_sampling=self.control_sampling)
             pos_meta["exclusion_policy"] = policy
             neg_meta["exclusion_policy"] = policy
             control_maps[program.name] = {"positive": {"controls": pos_controls, "metadata": pos_meta}, "negative": {"controls": neg_controls, "metadata": neg_meta}}
@@ -555,8 +590,8 @@ class HierAnnotPipeline:
                 excluded = set(malignant_markers_by_group.get(_get_competition_group(prog), set()))
             else:
                 raise ValueError(f"Unsupported malignant_control_gene_exclusion_policy: {policy}")
-            pos_controls, pos_meta = sample_control_genes_for_markers(pos_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded)
-            neg_controls, neg_meta = sample_control_genes_for_markers(neg_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded)
+            pos_controls, pos_meta = sample_control_genes_for_markers(pos_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded, control_sampling=self.control_sampling)
+            neg_controls, neg_meta = sample_control_genes_for_markers(neg_genes, gene_bins, bin_lookup, list(resolved_config["control_size_fallbacks"]), rng=rng, excluded_genes=excluded, control_sampling=self.control_sampling)
             pos_meta["exclusion_policy"] = policy
             pos_meta["malignant_competition_group"] = _get_competition_group(prog)
             neg_meta["exclusion_policy"] = policy
@@ -568,6 +603,21 @@ class HierAnnotPipeline:
         df = all_scores.copy()
         if df.empty:
             return df
+
+        def robust_scale(s: pd.Series) -> float:
+            vals = s.astype(float).to_numpy()
+            vals = vals[np.isfinite(vals)]
+            if vals.size < 2:
+                return np.nan
+            mad = np.median(np.abs(vals - np.median(vals)))
+            scale = 1.4826 * mad if mad > 0 else np.std(vals)
+            return float(scale) if np.isfinite(scale) and scale > 0 else np.nan
+
+        scale_floor = 0.0
+        if self.robust_scale_floor_fraction:
+            label_scales = df.groupby("label", sort=False)["score"].apply(robust_scale).dropna()
+            if not label_scales.empty:
+                scale_floor = float(self.robust_scale_floor_fraction * label_scales.median())
 
         def robust_z(s: pd.Series) -> pd.Series:
             vals = s.astype(float)
@@ -581,10 +631,10 @@ class HierAnnotPipeline:
 
             finite_vals = vals.to_numpy()[finite]
             med = np.median(finite_vals)
-            mad = np.median(np.abs(finite_vals - med))
-            scale = 1.4826 * mad if mad > 0 else np.std(finite_vals)
-            if not np.isfinite(scale) or scale <= 0:
+            scale = robust_scale(s)
+            if not np.isfinite(scale):
                 scale = 1.0
+            scale = max(scale, scale_floor)
 
             out.loc[vals.index[finite]] = (finite_vals - med) / scale
             return out
@@ -1029,6 +1079,7 @@ class HierAnnotPipeline:
             "branch_child_rescue_weight": float(self.branch_child_rescue_weight),
             "level1_branch_child_rescue_weight": float(self.level1_branch_child_rescue_weight),
             "branch_routing_raw_weight": float(self.branch_routing_raw_weight),
+            "robust_scale_floor_fraction": self.robust_scale_floor_fraction,
             "weak_raw_score_threshold": float(self.weak_raw_score_threshold),
             "min_branch_supported_raw_score": float(self.min_branch_supported_raw_score),
             "min_leaf_raw_score": float(self.min_leaf_raw_score),
@@ -1054,6 +1105,7 @@ class HierAnnotPipeline:
             negative_weight=self.negative_weight,
             detection_floor=float(resolved_config["detection_floor"]),
             delta_clip_quantile=resolved_config.get("delta_clip_quantile"),
+            control_aggregation=self.control_aggregation,
         )
         all_scores = self._add_decision_metrics(all_scores)
         annotations = [asdict(decide_cluster_annotation_from_scores(
@@ -1105,6 +1157,7 @@ class HierAnnotPipeline:
                 negative_weight=self.negative_weight,
                 detection_floor=float(resolved_config["detection_floor"]),
                 delta_clip_quantile=resolved_config.get("delta_clip_quantile"),
+                control_aggregation=self.control_aggregation,
                 raw_weight=self.branch_routing_raw_weight,
                 weak_raw_score_threshold=self.weak_raw_score_threshold,
             )

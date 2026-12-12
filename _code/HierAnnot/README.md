@@ -22,6 +22,7 @@ HierAnnot implements a hierarchical competitive marker-program workflow adapted 
 - [Quick start](#quick-start)
     - [Input expectations](#nput-expectations)
     - [Branch-support routing](#branch-support-routing)
+    - [Matched-control scoring](#matched-control-scoring)
     - [Examples and diagnostic plots](#examples-and-diagnostic-plots)
 - [Hierarchies and marker programs](#hierarchies-and-marker-programs)
     - [Hierarchy design guidelines](#hierarchy-design-guidelines)
@@ -131,6 +132,40 @@ pipe = HierAnnotPipeline(
 )
 ```
 
+### Matched-control scoring
+
+Each marker is compared with control genes from the same expression bin, and
+the resulting deltas feed the per-program `score`. Three options control this:
+
+- `control_sampling="all_in_bin"` (default) uses every eligible gene in the
+  marker's bin. Scores do not depend on `random_state` or on gene order. With
+  `"random"`, `control_size_fallbacks` genes are sampled per marker (previous 
+  default before `v0.8.55`).
+- `control_aggregation="median"` (default) summarises the controls by their
+  median, so a few highly expressed, cluster-specific genes in a bin cannot
+  inflate the background. `"mean"` restores the previous behaviour.
+- `robust_scale_floor_fraction=1.0` (default) floors each program's robust
+  scale at this fraction of the run's median program scale before computing
+  the cross-cluster z-score used by `decision_score`. Without it, programs
+  with few or narrowly expressed markers get a tiny MAD and can win sibling
+  competition despite weaker raw enrichment. Use `None` to disable.
+
+`control_gene_exclusion_policy` is applied before either sampling mode, so
+excluded marker genes are never used as controls. The medium and large
+presets exclude every hierarchy marker. The small-panel preset excludes only
+markers from the program's own branch, because excluding every marker leaves
+too few representative controls in the high-expression bins of a 1k panel.
+
+```python
+pipe = HierAnnotPipeline(
+    root_programs=roots,
+    control_sampling="random",        # previous behaviour before `v0.8.55`
+    control_aggregation="mean",       # previous behaviour
+    robust_scale_floor_fraction=None, # previous behaviour
+    random_state=0,
+)
+```
+
 ### Examples and diagnostic plots
 
 You can find expanded example scripts under the `examples` subfolder.
@@ -170,6 +205,12 @@ Design principles of current built-in hierarchies:
    - State programs such as cycling, stress/IFN, EMT, or transformation are often better handled as auxiliary state tracks rather than as lineage nodes.
    - `hierannot>=0.8.2` introduces built-in `MalignantProgram` sets that could be used to flag cluster for tumor status in additional to hierarhical lineage-based cell types and allow incorporate the tumor-focused labels into the final export label. 
    - When use with `malignant_integration_mode="flag_only"`, the `malignant_programs` of `HierAnnotPipeline` can also be used as an auxiliary program-status layer for proliferation, stress, fibrosis, inflammation, or other disease-state programs without changing normal hierarchy export labels.
+
+6. **Avoid markers shared across levels and markers prone to ambient spillover**
+   - The built-in hierarchies are designed with spatial data in mind with extra attention to potential ambient spillover and robustness across targeted RNA panels of different size. 
+   - A marker shared by a shallow node and a deeper node in another branch (for example S100A8/S100A9 in neutrophils and monocytes) favours the shallow node. Keep at most one shared marker, and use the other lineage's specific genes as negatives.
+   - Highly abundant transcripts from neighbouring cells, such as immunoglobulins or acinar enzymes in spatial data, make poor negatives for other lineages and should not separate sibling subtypes. They can still serve as a lineage-level positive where the source lineage is much higher than its neighbours: for example, IGKC is on the `B cell` parent to pull B/plasma clusters away from myeloid calls, while `Plasma cell` vs `Naive/memory B cell` is decided by secretory and B-identity genes.
+   - Give each node enough markers present on 1k, 6k and whole-transcriptome panels; nodes with only two or three effective markers after parent-marker subtraction score noisily.
 
 These same principles are useful for user-defined hierarchies so custom branches remain compatible with HierAnnot routing, panel compilation, and export logic.
 

@@ -62,7 +62,16 @@ def sample_control_genes_for_markers(
     control_size_fallbacks: List[int],
     rng: Optional[np.random.Generator] = None,
     excluded_genes: Optional[Set[str]] = None,
+    control_sampling: str = "random",
 ) -> Tuple[Dict[str, List[str]], Dict[str, object]]:
+    """Pick expression-matched control genes for each marker.
+
+    ``control_sampling="random"`` draws ``control_size_fallbacks`` genes from the
+    marker's expression bin. ``"all_in_bin"`` uses every eligible gene in the bin,
+    which removes seed dependence of the resulting scores.
+    """
+    if control_sampling not in {"random", "all_in_bin"}:
+        raise ValueError(f"Unsupported control_sampling: {control_sampling}")
     rng = rng or np.random.default_rng(0)
     excluded_genes = set() if excluded_genes is None else set(excluded_genes)
     marker_genes = [g for g in marker_genes if g in gene_bins.index]
@@ -78,6 +87,10 @@ def sample_control_genes_for_markers(
         bin_id = int(gene_bins[gene])
         candidates = [g for g in bin_lookup.get(bin_id, []) if g != gene and g not in excluded_genes]
         sampled: List[str] = []
+        if control_sampling == "all_in_bin":
+            control_map[gene] = sorted(candidates)
+            controls_per_marker[gene] = len(candidates)
+            continue
         for desired_n in fallback_sizes:
             if len(candidates) >= desired_n:
                 sampled = rng.choice(candidates, size=desired_n, replace=False).tolist()
