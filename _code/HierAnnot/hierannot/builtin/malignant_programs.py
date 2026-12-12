@@ -144,6 +144,7 @@ _MELANOCYTIC_REPORT_ON_LINEAGES = ["Melanocyte"]
 _LYMPHOID_REPORT_ON_LINEAGES = [
     "Immune",
     "B cell",
+    "Naive/memory B cell",
     "Plasma cell",
     "T cell",
     "CD4 T cell",

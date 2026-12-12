@@ -7,22 +7,38 @@ from .schema import _meta, _mp
 
 
 def _immune_core() -> List[MarkerProgram]:
-    cd4 = _mp("CD4 T cell", ["IL7R", "LTB", "MAL", "HLA-DRA", "TRAC"], ["NKG7", "PRF1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
-    cd8 = _mp("CD8 T cell", ["NKG7", "CCL5", "PRF1", "GZMB", "TRAC"], ["IL7R"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    cd4 = _mp("CD4 T cell", ["CD4", "IL7R", "LTB", "MAL", "TRAC"], ["NKG7", "PRF1", "CD8A", "FOXP3"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    cd8 = _mp("CD8 T cell", ["CD8A", "CD8B", "NKG7", "CCL5", "GZMK", "TRAC"], ["IL7R", "CD4", "FOXP3"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
     treg = _mp("Treg", ["IL2RA", "FOXP3", "TIGIT", "CTLA4", "LTB"], ["NKG7", "PRF1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="optional", lineage_module="immune"))
     tcell = _mp("T cell", ["CD3D", "CD3E", "TRBC1", "TRAC", "LTB"], ["MS4A1", "LYZ"], [cd4, cd8, treg], "Pan-T lineage markers.", metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
 
-    plasma = _mp("Plasma cell", ["MZB1", "JCHAIN", "SDC1", "XBP1", "IGKC"], ["CD3D", "LYZ"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
-    bcell = _mp("B cell", ["MS4A1", "CD79A", "CD74", "HLA-DRA", "CD79B"], ["CD3D", "LYZ"], [plasma], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # Immunoglobulin transcripts (IGKC etc.) spill into neighbouring clusters in spatial data,
+    # so Plasma relies on secretory/plasma-specific genes and penalises B-cell identity genes.
+    plasma = _mp("Plasma cell", ["MZB1", "JCHAIN", "SDC1", "XBP1", "TNFRSF17", "DERL3", "PRDM1"], ["CD3D", "LYZ", "MS4A1", "CD19"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # Naive/memory B is the non-secretory sibling of Plasma, so B-lineage clusters are not forced into Plasma.
+    naive_b = _mp("Naive/memory B cell", ["MS4A1", "CD19", "BANK1", "PAX5", "CR2", "FCER2", "TNFRSF13C", "BLK", "CD22", "IGHD"], ["MZB1", "JCHAIN", "TNFRSF17", "PRDM1", "CD3D", "CD3E"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # B-lineage parent: IGKC pulls B/plasma clusters away from myeloid/DC calls; MHC-II genes (CD74/HLA-DRA)
+    # are left to the myeloid/DC branch because they are higher there than in B cells.
+    bcell = _mp("B cell", ["MS4A1", "CD79A", "CD79B", "CD19", "IGKC"], ["CD3D", "LYZ"], [plasma, naive_b], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
 
-    nk = _mp("NK cell", ["NKG7", "KLRD1", "GNLY", "PRF1", "FCGR3A"], ["CD3D", "MS4A1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    nk = _mp("NK cell", ["NKG7", "KLRD1", "GNLY", "PRF1", "FCGR3A"], ["CD3D", "CD3E", "MS4A1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
     macro = _mp("Macrophage", ["LYZ", "C1QA", "C1QB", "APOE", "FCER1G"], ["CD3D", "EPCAM"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
-    mono = _mp("Monocyte", ["LYZ", "S100A8", "S100A9", "CTSS", "FCN1"], ["CD3D", "EPCAM"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
-    dc = _mp("Dendritic cell", ["FCER1A", "CST3", "HLA-DRA", "CD74", "CLEC10A"], ["NKG7", "EPCAM"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # Only one of the S100A8/S100A9 pair is kept so the shared neutrophil alarmins cannot
+    # rescue the Myeloid branch on true neutrophils; granulocyte receptors are negatives.
+    mono = _mp("Monocyte", ["LYZ", "CTSS", "FCN1", "CD14", "VCAN", "CD300E", "LILRB2", "S100A8"], ["CD3D", "EPCAM", "CXCR2", "CXCR1", "FCGR3B"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # cDC-specific genes carry the node because MHC-II is higher in macrophages; CCR7 is left out of CD4 T
+    # because mature (LAMP3+) DCs express it strongly. Endothelium is MHC-II+ in human tissue, hence PECAM1/VWF.
+    dc = _mp("Dendritic cell", ["CLEC10A", "CD1C", "FCER1A", "CLEC9A", "XCR1", "LAMP3", "CCL22", "CCL17", "IDO1", "CD1E", "FLT3", "HLA-DQA1", "HLA-DPB1", "CD74"], ["NKG7", "EPCAM", "C1QA", "C1QB", "PECAM1", "VWF"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
     myeloid = _mp("Myeloid", ["LYZ", "TYMP", "FCER1G", "CTSS", "SAT1"], ["CD3D", "EPCAM"], [macro, mono, dc], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
 
     mast = _mp("Mast cell", ["TPSAB1", "TPSB2", "KIT", "CPA3", "HDC"], ["CD3D", "MS4A1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
-    neut = _mp("Neutrophil", ["S100A8", "S100A9", "FCGR3B", "CXCR2", "CSF3R"], ["CD3D", "MS4A1"], metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
+    # S100A8/S100A9/CSF3R are shared with classical monocytes and FCGR3B/CXCR2 are absent
+    # from many targeted panels, so mononuclear/MHC-II negatives carry the Neutrophil-vs-Monocyte contrast.
+    neut = _mp(
+        "Neutrophil",
+        ["S100A8", "S100A9", "FCGR3B", "CXCR2", "CXCR1", "CSF3R"],
+        ["CD3D", "MS4A1", "LYZ", "CD14", "CSF1R", "CD74", "HLA-DRA", "C1QC", "PSAP"],
+        metadata=_meta("immune", "pan-tissue", "immune_core", role="major", lineage_module="immune"))
     return [tcell, bcell, nk, myeloid, mast, neut]
 
 
@@ -53,7 +69,7 @@ def _parenchymal_fallback_core() -> List[MarkerProgram]:
 def _stromal_core() -> List[MarkerProgram]:
     fibro = _mp(
         "Fibroblast",
-        ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1"],
+        ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1", "PDGFRA", "FBLN1", "COL6A3"],
         ["EPCAM", "PTPRC", "PECAM1", "KDR"],
         children=[],
         metadata=_meta("solid_tissue", "pan-solid-tissue", "solid_tissue_core", role="major", lineage_module="stromal"),
@@ -81,14 +97,15 @@ def _vascular_core() -> List[MarkerProgram]:
 def _mural_core() -> List[MarkerProgram]:
     pericyte = _mp(
         "Pericyte",
-        ["RGS5", "MCAM", "CSPG4", "PDGFRB", "DES"],
-        ["MYH11", "CNN1", "EPCAM", "KRT8", "KRT18", "KRT19"],
+        ["RGS5", "MCAM", "CSPG4", "PDGFRB", "DES", "KCNJ8", "HIGD1B", "NOTCH3"],
+        # Fibroblast ECM genes as negatives keep PDGFRB+ fibroblasts out of the pericyte leaf.
+        ["MYH11", "CNN1", "EPCAM", "KRT8", "KRT18", "KRT19", "DCN", "LUM", "PDGFRA"],
         metadata=_meta("mural", "pan-solid-tissue", "solid_tissue_core", role="major", lineage_module="mural"),
     )
     mural = _mp(
         "Mural",
         ["RGS5", "MCAM", "CSPG4", "ACTA2", "MYH11"],
-        ["EPCAM", "PTPRC"],
+        ["EPCAM", "PTPRC", "DCN", "LUM"],
         children=[pericyte],
         metadata=_meta("solid_tissue", "pan-solid-tissue", "solid_tissue_core", role="major", lineage_module="mural"),
     )
@@ -185,7 +202,7 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
         children=[
             anchor(
                 "Mammary epithelial anchor",
-                ["EPCAM", "KRT8", "KRT18", "KRT19", "MUC1", "GATA3", "FOXA1", "ESR1", "PGR"],
+                ["GATA3", "ESR1", "PGR", "FOXA1", "SCGB2A2", "PIP", "ANKRD30A", "TFAP2B", "ELF5", "MUCL1"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "breast",
                 "breast_tme",
@@ -193,7 +210,7 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Intestinal epithelial anchor",
-                ["EPCAM", "KRT20", "CDX2", "VIL1", "FABP1", "MUC2", "TFF3", "SLC26A3"],
+                ["KRT20", "CDX2", "CDX1", "VIL1", "FABP1", "MUC2", "TFF3", "SLC26A3", "CDH17", "LGALS4"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "colon",
                 "colon_tme",
@@ -201,7 +218,8 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Renal parenchymal anchor",
-                ["LRP2", "CUBN", "SLC34A1", "UMOD", "AQP2", "NPHS1", "PODXL"],
+                ["LRP2", "CUBN", "SLC34A1", "UMOD", "AQP2", "NPHS1", "NPHS2", "PAX8", "PAX2", "SLC12A1", "SLC12A3",
+                 "CDH16", "KCNJ1", "GATM"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "kidney",
                 "kidney_tme",
@@ -209,7 +227,8 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Pancreatic parenchymal anchor",
-                ["PRSS1", "CPA1", "CPB1", "REG1A", "KRT19", "SOX9", "INS", "GCG"],
+                ["PRSS1", "CPA1", "CPB1", "REG1A", "CTRB1", "CTRB2", "CELA3A", "PNLIP", "CEL", "SPINK1", "PLA2G1B",
+                 "CUZD1", "INS", "GCG", "IAPP", "NKX6-1", "PDX1", "MAFA"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "pancreas",
                 "pancreas_tme",
@@ -217,7 +236,7 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Hepatic parenchymal anchor",
-                ["ALB", "APOA1", "APOH", "TTR", "HP", "CPS1", "KRT19", "KRT7"],
+                ["ALB", "APOA1", "APOH", "CPS1", "APOA2", "APOC3", "APOB", "FGA", "FGG", "HPX", "CYP2E1", "HAMP"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "liver",
                 "liver_tme",
@@ -225,7 +244,8 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Pulmonary epithelial anchor",
-                ["EPCAM", "SFTPA1", "SFTPB", "SFTPC", "AGER", "SCGB1A1", "FOXJ1", "NAPSA"],
+                ["SFTPA1", "SFTPB", "SFTPC", "SFTPD", "AGER", "SCGB1A1", "SCGB3A1", "SCGB3A2", "FOXJ1", "NAPSA",
+                 "LAMP3"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 "lung",
                 "lung_tme",
@@ -233,11 +253,22 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
             ),
             anchor(
                 "Squamous/keratinocyte epithelial anchor",
-                ["KRT5", "KRT14", "TP63", "KRT1", "KRT10", "IVL", "DSG1", "FLG", "LOR"],
+                ["KRT5", "KRT14", "TP63", "KRT1", "KRT10", "KRT2", "IVL", "DSG1", "FLG", "LOR", "KRTDAP", "DMKN",
+                 "SBSN", "CALML5", "KRT15", "COL17A1", "KRT6A", "KRT16", "SFN", "S100A2", "DSG3", "SERPINB5", "LY6D",
+                 "DSC3"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF", "MLANA"],
                 "squamous_epithelial",
-                "skin_tme", # prefer skin over tonsil, even though it supports both without distinction.
-                "Keratinocyte/squamous epithelial anchor. This supports a squamous epithelial context. Recommend `skin_tme` over `tonsil_tme` due to higher coverage although it cannot distinguish skin from tonsil/oropharynx without sample metadata.",
+                "skin_tme",
+                "Keratinocyte/squamous epithelial anchor for skin and cutaneous SCC. Includes keratinocyte genes present "
+                "on the CosMx 6k panel, which lacks most keratinization genes.",
+            ),
+            anchor(
+                "Mucosal squamous epithelial anchor",
+                ["KRT13", "KRT4", "SPRR3", "CRNN", "SPRR1B", "SPRR2A"],
+                ["PTPRC", "COL1A1", "PECAM1", "VWF", "MLANA"],
+                "tonsil",
+                "tonsil_tme",
+                "Non-keratinizing mucosal squamous epithelial anchor for tonsil/oropharynx tissue-origin screening.",
             ),
         ],
         description="Broad epithelial/parenchymal anchors for tissue-origin screening.",
@@ -247,12 +278,12 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
     melanocytic_anchors = _mp(
         "Melanocytic tissue anchors",
         ["MITF", "PMEL", "MLANA", "TYR", "TYRP1", "DCT", "SOX10"],
-        ["PTPRC", "COL1A1", "PECAM1", "VWF", "KRT14"],
+        ["PTPRC", "COL1A1", "PECAM1", "VWF", "KRT14", "MBP", "MOG", "MPZ"],
         children=[
             anchor(
                 "Melanocyte anchor",
                 ["MITF", "PMEL", "MLANA", "TYR", "TYRP1", "DCT", "SOX10"],
-                ["PTPRC", "COL1A1", "PECAM1", "VWF", "KRT14"],
+                ["PTPRC", "COL1A1", "PECAM1", "VWF", "KRT14", "MBP", "MOG", "MPZ"],
                 "skin",
                 "skin_tme",
                 "Melanocyte anchor for skin/melanocytic tissue-origin screening.",
@@ -265,12 +296,12 @@ def _tissue_origin_screen() -> List[MarkerProgram]:
     neural_anchors = _mp(
         "Neural/glial tissue anchors",
         ["SNAP25", "SYT1", "RBFOX3", "TUBB3", "AQP4", "GFAP", "MOG", "MBP", "OLIG1"],
-        ["PTPRC", "COL1A1", "PECAM1", "EPCAM"],
+        ["PTPRC", "COL1A1", "PECAM1", "EPCAM", "INS", "GCG", "IAPP"],
         children=[
             anchor(
                 "Neural/glial anchor",
                 ["SNAP25", "SYT1", "RBFOX3", "TUBB3", "AQP4", "GFAP", "MOG", "MBP", "OLIG1"],
-                ["PTPRC", "COL1A1", "PECAM1", "EPCAM"],
+                ["PTPRC", "COL1A1", "PECAM1", "EPCAM", "INS", "GCG", "IAPP"],
                 "brain",
                 "brain_core",
                 "Broad neural/glial anchor for brain-like tissue-origin screening.",
@@ -364,13 +395,13 @@ def _kidney_tme() -> List[MarkerProgram]:
         if node.name == "Epithelial":
             roots[i] = _mp(
                 "Renal parenchymal",
-                ["LRP2", "CUBN", "SLC34A1", "UMOD", "KRT19", "AQP2", "NPHS1"],
+                ["LRP2", "CUBN", "SLC34A1", "UMOD", "KRT19", "AQP2", "NPHS1", "CD24", "PAX8", "CDH16"],
                 ["PTPRC", "COL1A1", "PECAM1", "VWF"],
                 children=[
-                    _mp("Proximal tubule", ["LRP2", "CUBN", "SLC34A1", "ALDOB", "AQP1"], ["KRT19"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
-                    _mp("Distal/TAL-like", ["SLC12A1", "UMOD", "KCNJ1", "FXYD2", "CLDN16"], ["LRP2"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
-                    _mp("Collecting duct", ["KRT19", "EPCAM", "AQP2", "FXYD4", "SCNN1G"], ["LRP2"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
-                    _mp("Podocyte", ["NPHS1", "NPHS2", "PODXL", "WT1", "SYNPO"], ["KRT19"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
+                    _mp("Proximal tubule", ["LRP2", "CUBN", "SLC34A1", "ALDOB", "AQP1", "GPX3", "GATM", "MIOX", "PDZK1IP1"], ["KRT19"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
+                    _mp("Distal/TAL-like", ["SLC12A1", "UMOD", "KCNJ1", "FXYD2", "CLDN16", "EGF", "CASR"], ["LRP2", "AQP3", "GATA3"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
+                    _mp("Collecting duct", ["KRT19", "EPCAM", "AQP2", "FXYD4", "SCNN1G", "AQP3", "GATA3"], ["LRP2"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
+                    _mp("Podocyte", ["NPHS1", "NPHS2", "PODXL", "WT1", "SYNPO", "PTGDS", "PLA2R1", "SPOCK2", "CLIC5"], ["KRT19"], metadata=_meta("epithelial", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal")),
                 ],
                 metadata=_meta("solid_tissue", "kidney", "kidney_tme", role="major", lineage_module="kidney_parenchymal"),
             )
@@ -391,9 +422,12 @@ def _tonsil_tme() -> List[MarkerProgram]:
             node.children = list(node.children) + [
                 _mp(
                     "Squamous epithelial",
-                    ["KRT5", "KRT14", "TP63", "KRT1", "KRT10", "IVL", "DSG1", "DSG3"],
+                    ["KRT5", "KRT14", "TP63", "KRT1", "KRT10", "IVL", "DSG1", "DSG3",
+                     "KRT13", "KRT4", "KRT6A", "KRT16", "SPRR3", "SPRR2A"],
                     ["PTPRC", "COL1A1", "PECAM1", "VWF", "MLANA", "PMEL"],
-                    description="Mucosal squamous epithelial refinement for tonsil/oropharyngeal TME annotation. ",
+                    description="Mucosal squamous epithelial refinement for tonsil/oropharyngeal TME annotation; "
+                    "includes non-keratinizing mucosal markers (KRT13/KRT4/SPRR3) because TP63/IVL/DSG1 are absent "
+                    "from most CosMx 1k/6k panels.",
                     metadata=_meta("epithelial", "tonsil", "tonsil_tme", role="major", lineage_module="tonsil_squamous"),
                 )
             ]
@@ -441,8 +475,9 @@ def _pancreas_tme() -> List[MarkerProgram]:
                     ),
                     _mp(
                         "Endocrine",
-                        ["CHGA", "CHGB", "ISL1", "PAX6", "PCSK1"],
-                        ["KRT19", "PRSS1", "CPA1"],
+                        ["CHGA", "CHGB", "SCG5", "TTR", "PCSK2", "NEUROD1", "SCG2", "PTPRN", "INS", "GCG", "SST", "PPY"],
+                        # No acinar negatives: ambient PRSS1/CPA1 is high in islet clusters on large panels.
+                        ["KRT19"],
                         metadata=_meta("epithelial", "pancreas", "pancreas_tme", role="major", lineage_module="pancreas_parenchymal"),
                     ),
                 ],
@@ -451,7 +486,7 @@ def _pancreas_tme() -> List[MarkerProgram]:
         elif node.name == "Fibroblast":
             roots[i] = _mp(
                 "Fibroblast",
-                ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1"],
+                ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1", "PDGFRA", "FBLN1", "COL6A3"],
                 ["EPCAM", "PTPRC", "PECAM1", "KDR"],
                 children=[
                     _mp(
@@ -491,7 +526,7 @@ def _liver_tme() -> List[MarkerProgram]:
         elif node.name == "Fibroblast":
             roots[i] = _mp(
                 "Fibroblast",
-                ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1"],
+                ["COL1A1", "COL1A2", "DCN", "LUM", "COL3A1", "PDGFRA", "FBLN1", "COL6A3"],
                 ["EPCAM", "PTPRC", "PECAM1", "KDR"],
                 children=[
                     _mp(

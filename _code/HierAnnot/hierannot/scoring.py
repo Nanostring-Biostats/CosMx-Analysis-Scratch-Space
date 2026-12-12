@@ -111,6 +111,11 @@ def _clip_deltas(values: List[float], quantile: Optional[float]) -> List[float]:
 
 
 
+def _aggregate_controls(values: pd.Series, how: str) -> float:
+    return float(values.median() if how == "median" else values.mean())
+
+
+
 def score_program_across_clusters(
     expr: pd.DataFrame,
     program: CompiledMarkerProgram,
@@ -121,7 +126,10 @@ def score_program_across_clusters(
     negative_weight: float = 0.5,
     detection_floor: float = 0.0,
     delta_clip_quantile: Optional[float] = None,
+    control_aggregation: str = "mean",
 ) -> List[ScoreRecord]:
+    if control_aggregation not in {"mean", "median"}:
+        raise ValueError(f"Unsupported control_aggregation: {control_aggregation}")
     marker_info = prepare_program_markers(
         program=program,
         gene_index=expr.index,
@@ -156,7 +164,7 @@ def score_program_across_clusters(
             controls = positive_control_map.get(gene, [])
             if not controls:
                 continue
-            control_val = float(expr.loc[controls, cluster].mean())
+            control_val = _aggregate_controls(expr.loc[controls, cluster], control_aggregation)
             positive_deltas.append(marker_val - control_val)
             positive_marker_values.append(marker_val)
             positive_control_values.append(control_val)
@@ -168,7 +176,7 @@ def score_program_across_clusters(
             controls = negative_control_map.get(gene, [])
             if not controls:
                 continue
-            control_val = float(expr.loc[controls, cluster].mean())
+            control_val = _aggregate_controls(expr.loc[controls, cluster], control_aggregation)
             negative_deltas.append(marker_val - control_val)
             negative_marker_values.append(marker_val)
             negative_control_values.append(control_val)
@@ -252,6 +260,7 @@ def score_programs_across_clusters(
     negative_weight: float = 0.5,
     detection_floor: float = 0.0,
     delta_clip_quantile: Optional[float] = None,
+    control_aggregation: str = "mean",
 ) -> pd.DataFrame:
     rows = []
     for program in programs:
@@ -265,6 +274,7 @@ def score_programs_across_clusters(
             negative_weight=negative_weight,
             detection_floor=detection_floor,
             delta_clip_quantile=delta_clip_quantile,
+            control_aggregation=control_aggregation,
         )
         rows.extend(record.__dict__ for record in records)
     return pd.DataFrame(rows)
