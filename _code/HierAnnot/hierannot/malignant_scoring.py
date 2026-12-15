@@ -417,6 +417,7 @@ def _score_malignant_programs(
     delta_clip_quantile: Optional[float] = None,
     raw_weight: float = 0.60,
     weak_raw_score_threshold: float = 0.10,
+    control_aggregation: str = "mean",
 ) -> pd.DataFrame:
     """Score malignant/transformation programs across clusters.
 
@@ -451,6 +452,7 @@ def _score_malignant_programs(
             negative_weight=float(negative_weight),
             detection_floor=float(detection_floor),
             delta_clip_quantile=delta_clip_quantile,
+            control_aggregation=control_aggregation,
         )
         if base.empty:
             return _empty_malignant_scores()

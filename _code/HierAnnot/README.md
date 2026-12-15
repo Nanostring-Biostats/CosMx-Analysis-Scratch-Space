@@ -22,6 +22,7 @@ HierAnnot implements a hierarchical competitive marker-program workflow adapted 
 - [Quick start](#quick-start)
     - [Input expectations](#nput-expectations)
     - [Branch-support routing](#branch-support-routing)
+    - [Matched-control scoring](#matched-control-scoring)
     - [Examples and diagnostic plots](#examples-and-diagnostic-plots)
 - [Hierarchies and marker programs](#hierarchies-and-marker-programs)
     - [Hierarchy design guidelines](#hierarchy-design-guidelines)
@@ -131,6 +132,40 @@ pipe = HierAnnotPipeline(
 )
 ```
 
+### Matched-control scoring
+
+Each marker is compared with control genes from the same expression bin, and
+the resulting deltas feed the per-program `score`. Three options control this:
+
+- `control_sampling="all_in_bin"` (default) uses every eligible gene in the
+  marker's bin. Scores do not depend on `random_state` or on gene order. With
+  `"random"`, `control_size_fallbacks` genes are sampled per marker (previous 
+  default before `v0.8.55`).
+- `control_aggregation="median"` (default) summarises the controls by their
+  median, so a few highly expressed, cluster-specific genes in a bin cannot
+  inflate the background. `"mean"` restores the previous behaviour.
+- `robust_scale_floor_fraction=1.0` (default) floors each program's robust
+  scale at this fraction of the run's median program scale before computing
+  the cross-cluster z-score used by `decision_score`. Without it, programs
+  with few or narrowly expressed markers get a tiny MAD and can win sibling
+  competition despite weaker raw enrichment. Use `None` to disable.
+
+`control_gene_exclusion_policy` is applied before either sampling mode, so
+excluded marker genes are never used as controls. The medium and large
+presets exclude every hierarchy marker. The small-panel preset excludes only
+markers from the program's own branch, because excluding every marker leaves
+too few representative controls in the high-expression bins of a 1k panel.
+
+```python
+pipe = HierAnnotPipeline(
+    root_programs=roots,
+    control_sampling="random",        # previous behaviour before `v0.8.55`
+    control_aggregation="mean",       # previous behaviour
+    robust_scale_floor_fraction=None, # previous behaviour
+    random_state=0,
+)
+```
+
 ### Examples and diagnostic plots
 
 You can find expanded example scripts under the `examples` subfolder.
@@ -170,6 +205,12 @@ Design principles of current built-in hierarchies:
    - State programs such as cycling, stress/IFN, EMT, or transformation are often better handled as auxiliary state tracks rather than as lineage nodes.
    - `hierannot>=0.8.2` introduces built-in `MalignantProgram` sets that could be used to flag cluster for tumor status in additional to hierarhical lineage-based cell types and allow incorporate the tumor-focused labels into the final export label. 
    - When use with `malignant_integration_mode="flag_only"`, the `malignant_programs` of `HierAnnotPipeline` can also be used as an auxiliary program-status layer for proliferation, stress, fibrosis, inflammation, or other disease-state programs without changing normal hierarchy export labels.
+
+6. **Avoid markers shared across levels and markers prone to ambient spillover**
+   - The built-in hierarchies are designed with spatial data in mind with extra attention to potential ambient spillover and robustness across targeted RNA panels of different size. 
+   - A marker shared by a shallow node and a deeper node in another branch (for example S100A8/S100A9 in neutrophils and monocytes) favours the shallow node. Keep at most one shared marker, and use the other lineage's specific genes as negatives.
+   - Highly abundant transcripts from neighbouring cells, such as immunoglobulins or acinar enzymes in spatial data, make poor negatives for other lineages and should not separate sibling subtypes. They can still serve as a lineage-level positive where the source lineage is much higher than its neighbours: for example, IGKC is on the `B cell` parent to pull B/plasma clusters away from myeloid calls, while `Plasma cell` vs `Naive/memory B cell` is decided by secretory and B-identity genes.
+   - Give each node enough markers present on 1k, 6k and whole-transcriptome panels; nodes with only two or three effective markers after parent-marker subtraction score noisily.
 
 These same principles are useful for user-defined hierarchies so custom branches remain compatible with HierAnnot routing, panel compilation, and export logic.
 
@@ -741,6 +782,16 @@ fig, ax = plot_cluster_annotation_heatmap(result, level=1)
 You can restrict cluster-profile aggregation to a subset of cells using `include_obs_mask`, for example `include_obs_mask="include"` to use `adata.obs["include"]`. Clusters excluded from analysis can later be filled as `unassigned` in the join table, while analyzed clusters with weak or ambiguous support can be exported as `unknown` via `make_cell_annotation_join_table(...)`.
 
 Use `make_cluster_annotation_export_summary()` to tune unknown/mixed/export labeling at the cluster level before expanding back to cells. The default `export_view="compact"` returns the join-ready label columns plus the most useful normal, malignant, and integrated diagnostics; use `export_view="diagnostic"` to return the full derived table. One could also run it with `rerun_decision=True` and new weights/thresholds to tune the decision routing in addition to the export logic if requested. Then use `expand_cluster_annotation_to_cells()` to build a join-ready per-cell table.
+
+To flag immune clusters from the final export labels, use `score_immune_export_labels()`. It returns `1.0` for full immune labels, `candidate_<immune>` labels, and mixed labels whose components are all immune (e.g. `mixed_b_cell.treg`); `0.5` for mixed labels with only some immune components (e.g. `mixed_fibroblast.plasma_cell`); and `0.0` otherwise. Tumor-like labels are scored by their normal-label suffix. Pass `extra_immune_terms=[...]` for immune names from custom hierarchies that the built-in matcher does not recognize.
+
+```python
+from hierannot import score_immune_export_labels
+
+cluster_export["annot_export_immune_score"] = score_immune_export_labels(cluster_export)
+# also works on cluster-suffixed labels (e.g. "Macrophage_4"); a trailing "_<digits>" is stripped
+score_immune_export_labels(cluster_export, label_column="annot_export_label_with_cluster")
+```
 
 ### Saving and reloading a result bundle
 
