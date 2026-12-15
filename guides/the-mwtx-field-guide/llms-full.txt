@@ -1,0 +1,2916 @@
+# Full Text of Project
+> Auto-generated context for LLMs.
+
+
+
+====================
+START OF FILE: cell-typing.html
+====================
+
+For cell typing, we’ll simply examine the marker genes for each of the Leiden clusters that we defined earlier and use that as the basis of cell typing. We’ll group cell types into broad and fine groupings. Because pre-trained HieraType models have not yet been developed for mouse (at the time of writing this), the Mouse WTX cell typing workflow currently relies solely on unsupervised 
+Leiden clustering
+ and canonical marker gene annotation. Once we have the cell types defined, we’ll use those cell types, their spatial arrangement, and the spatial arrangement of the Novae domains that we identified earlier to assign a function name to each domain.
+
+R code
+
+```
+source("./preamble.R")
+reticulate::source_python("./preamble.py")
+analysis_dir <- file.path(getwd(), "analysis_results")
+input_dir <- file.path(analysis_dir, "input_files")
+output_dir <- file.path(analysis_dir, "output_files")
+analysis_asset_dir <- "./assets/analysis_results"
+ct_dir <- file.path(output_dir, "ct")
+if(!dir.exists(ct_dir)){
+  dir.create(ct_dir, recursive = TRUE)
+}
+results_list_file = file.path(analysis_dir, "results_list.rds")
+if(!file.exists(results_list_file)){
+  results_list <- list()
+  saveRDS(results_list, results_list_file)
+} else {
+  results_list <- readRDS(results_list_file)  
+}
+
+library(scales)
+library(Matrix)
+source("./helpers.R")
+```
+
+5.1
+ Cell Type Determination
+
+Load the data and make a copy of the 
+leiden_pr
+ metadata column that we’ll use.
+
+Python Code
+
+```
+adata = ad.read_h5ad(os.path.join(r.analysis_dir, "anndata-2-leiden.h5ad"))
+
+cluster_renaming = {}
+initial = "C"
+for name in adata.obs['leiden_pr'].unique():
+  cluster_renaming[name] = f"{initial}-{name}"
+adata.obs['leiden'] = adata.obs['leiden_pr'].map(cluster_renaming)
+```
+
+Subsample clusters for computational tractability.
+
+```
+random_seed = 98103
+np.random.seed(random_seed)
+
+target_cells_per_cluster = 10000
+cells_to_keep_indices = []
+cluster_counts = adata.obs['leiden'].value_counts()
+
+for cluster_label in cluster_counts.index:
+    cluster_cells = adata.obs_names[adata.obs['leiden'] == cluster_label]
+    num_cells_in_cluster = len(cluster_cells)
+
+    if num_cells_in_cluster > target_cells_per_cluster:
+        print(f"Cluster '{cluster_label}' has {num_cells_in_cluster} cells, subsampling to {target_cells_per_cluster}.")
+        subsampled_cells = np.random.choice(
+            cluster_cells,
+            size=target_cells_per_cluster,
+            replace=False
+        )
+        cells_to_keep_indices.extend(subsampled_cells)
+    else:
+      cells_to_keep_indices.extend(cluster_cells)
+
+adata_subsampled = adata[cells_to_keep_indices, :].copy()
+
+1adata_subsampled.X = adata_subsampled.layers['TC'].copy()
+```
+
+1
+
+If you do not have the log1p-transformed total counts layer ‘TC’ saved, run 
+sc.pp.normalize_total
+ and 
+sc.pp.log1p
+ (see 
+?sec-tc-workflow
+).
+
+Run 
+rank_genes_groups
+ and save results.
+
+```
+ct_dir = r.ct_dir
+sc.settings.figdir = ct_dir
+
+sc.tl.rank_genes_groups(adata_subsampled, 'leiden', method='wilcoxon',
+  solver='saga', max_iter=200, pts=True) # ~an hour using logreg
+sc.pl.rank_genes_groups(adata_subsampled, n_genes=8, sharey=True, fontsize=10, save="_marker_gene_ranks_global.png")
+sc.pl.rank_genes_groups_dotplot(adata_subsampled, n_genes=8, save="_marker_gene_dotplot_global.png")
+
+filename = os.path.join(r.analysis_dir, "anndata-5-subset-marker-genes.h5ad")
+
+adata_subsampled.write_h5ad(
+  filename,
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+Determine the dominant cell types that are likely found within each Leiden cluster. While some Leiden clusters will have a high proportion of cells that are of the same type or state, keep in mind that other Leiden clusters might be composites of cell types. More advanced cell typing was omitted here.
+
+Figure 5.1: Marker gene ranks by Leiden cluster (global).
+
+Figure 5.2: Marker gene dot plot by Leiden cluster (global).
+
+Examine the clusters by extracting the top 25 markers and their relative scores and comparing to the literature. Like 
+The Guide
+, we’ll make use of Large Language Models to provide supportive information here; note that LLMs can provide inaccurate results. I find that providing the spatial locations of Leiden clusters (or cell types) can aid in interpetation – especially in model organisms like mouse.
+
+```
+import pandas as pd
+
+def format_ranked_genes(adata, n_genes=25, key="rank_genes_groups"):
+  """Extracts top marker genes directly from adata.uns['rank_genes_groups']."""
+  rgg = adata.uns[key]
+  groups = list(rgg["names"].dtype.names)
+
+  marker_dict = {}
+  dfs = []
+
+  for g in groups:
+    names = rgg["names"][g][:n_genes]
+    scores = rgg["scores"][g][:n_genes]
+
+    marker_dict[str(g)] = [
+        (str(gene), round(float(score), 4)) for gene, score in zip(names, scores)
+    ]
+
+    group_data = {
+        "group": [str(g)] * len(names),
+        "rank": list(range(1, len(names) + 1)),
+        "names": [str(x) for x in names],
+        "scores": [float(x) for x in scores],
+    }
+    for col in ["logfoldchanges", "pvals", "pvals_adj", "pts", "pts_rest"]:
+      if col in rgg and rgg[col] is not None:
+        group_data[col] = list(rgg[col][g][:n_genes])
+
+    dfs.append(pd.DataFrame(group_data))
+
+  marker_df = pd.concat(dfs, ignore_index=True).set_index(["group", "rank"])
+  return marker_dict, marker_df
+```
+
+```
+marker_dict, marker_df = format_ranked_genes(adata_subsampled, 25)
+
+csv_file_path = os.path.join(ct_dir, "mouse_embryo_top_marker_genes_global.csv")
+marker_df.to_csv(csv_file_path, index=True)
+
+print(f"I am analyzing a CosMx SMI dataset of from mouse embryo and have run Leiden clustering.\nI would like your help in predicting the most like cell type given the marker gene profile from this subset of data.\nBelow is a dictionary of results where the key represents the Leiden cluster\nname and its corresponding item is a list of ordered tuples where each tuple\nprovides the marker name and the relative score for that marker.\n\n Please provide a table with the columns that represent 1. inferred cell type 2. your confidence in that cell type 3. up to five markers from the list that are key to your result and 4. a brief justification of your result. Please present the results in a markdown table format to make it easier to copy and paste.\n\n{marker_dict}")
+```
+
+After some back and forth (not shown here), we arrived at these cell types.
+
+Table 5.1: Estimating most likely cell type from Leiden clusters’ marker gene rankings. Note: predictions were generated with the aid of an LLM.
+
+Cluster
+
+Inferred Cell Type
+
+Detailed Cell Type
+
+Confidence
+
+Top 5 Key Markers
+
+Brief Justification
+
+C-0
+
+Epidermal Epithelium
+
+Epidermal / Surface Ectoderm Epithelium
+
+High
+
+Krt5, Krt15, Trp63, Epcam, Krt14
+
+Canonical basal and suprabasal keratinocyte markers (
+Krt5, Krt14, Krt15, Krt1, Krt10
+) paired with epidermal master regulator 
+Trp63
+ and epithelial adhesion molecules (
+Epcam, Cdh1
+).
+
+C-1
+
+Limb / Cranial Mesenchyme
+
+Cranial / Limb Bud Mesenchyme
+
+High
+
+Pdgfra, Twist1, Prrx1, Col1a1, Col3a1
+
+Classical mesenchymal transcription factors (
+Twist1, Prrx1
+) and 
+Pdgfra
+ alongside fibrillar collagens (
+Col1a1, Col3a1
+), characteristic of undifferentiated embryonic limb/craniofacial mesenchyme.
+
+C-2
+
+Fetal Fibroblasts
+
+Fetal Fibroblasts / Imprinted Stromal Mesenchyme
+
+High
+
+Col3a1, Dlk1, Gpc3, Dcn, Postn
+
+Rich in extracellular matrix proteins (
+Col3a1, Col1a1, Dcn, Postn, Fn1
+) and 
+Pdgfra
+, distinguished from C-1 by strong expression of imprinted fetal growth regulators (
+Dlk1, Gpc3, Igf2, Meg3
+).
+
+C-3
+
+Skeletal Muscle
+
+Skeletal Myoblasts / Developing Skeletal Muscle
+
+High
+
+Myh3, Acta1, Myog, Myod1, Ttn
+
+Definitive embryonic skeletal muscle profile featuring myogenic determination factors (
+Myod1, Myog
+), embryonic myosin heavy chains (
+Myh3, Myh8
+), and sarcomeric proteins (
+Acta1, Ttn, Mylpf
+).
+
+C-4
+
+Interstitial Fibroblasts
+
+Interstitial Fibroblasts / ECM-Secreting Stroma
+
+Medium-High
+
+Col3a1, Col1a2, Dcn, Sparc, Lum
+
+Strong pan-fibroblast collagen and proteoglycan signature (
+Col3a1, Col1a2, Dcn, Lum, Sparc, Fn1
+) lacking lineage-specific transcription factors like 
+Twist1
+ or 
+Tcf21
+.
+
+C-5
+
+Endothelial Cells
+
+Vascular Endothelial Cells
+
+High
+
+Cdh5, Pecam1, Cldn5, Esam, Sox7
+
+Unmistakable pan-endothelial signature driven by VE-cadherin (
+Cdh5
+), 
+Pecam1
+ (CD31), tight-junction 
+Cldn5
+, 
+Robo4
+, and endothelial transcription factor 
+Sox7
+.
+
+C-6
+
+Visceral Mesenchyme
+
+Splanchnic / Visceral Mesenchyme (Cardiopulmonary / Gut Stroma)
+
+High
+
+Tcf21, Foxf1, Tbx5, Tbx4, Acta2
+
+Co-expression of lateral plate/visceral mesoderm transcription factors (
+Foxf1, Tcf21, Tbx4, Tbx5, Hoxa5
+) with smooth muscle/myofibroblast markers (
+Acta2, Cald1
+).
+
+C-7
+
+Chondrocytes
+
+Chondrocytes / Developing Cartilage
+
+High
+
+Col2a1, Sox9, Acan, Col9a1, Col11a1
+
+Textbook chondrogenic profile anchored by master transcription factor 
+Sox9
+ and cartilage-specific matrix components (
+Col2a1, Col9a1/2/3, Col11a1/2, Acan, Matn1
+).
+
+C-8
+
+Macrophages
+
+Embryonic Macrophages / Myeloid Cells
+
+High
+
+Tyrobp, Fcer1g, Lyz2, Csf1r, C1qb
+
+Classic tissue-resident embryonic macrophage signature (
+Csf1r, C1qa/b/c, Mrc1, Lyz2
+) with myeloid master regulator 
+Spi1
+ (PU.1) and pan-leukocyte 
+Ptprc
+ (CD45).
+
+C-9
+
+Proliferating Erythroblasts
+
+Proliferating Erythroblasts (S-Phase)
+
+High
+
+Klf1, Hba-a2, Hbb-bs, H3c3, H2ac19
+
+Canonical erythroid lineage markers (
+Klf1, Hba-a2, Hbb-bs, Slc4a1, Ca2
+) coupled with massive replication-dependent histone expression (
+H3c3, H2ac19, H4c18
+), indicative of actively dividing erythroblasts.
+
+C-10
+
+Maturing Erythrocytes
+
+Maturing Erythrocytes / Orthochromatic Normoblasts
+
+High
+
+Slc4a1, Hba-a2, Hbb-bs, Alas2, Klf1
+
+Terminal erythroid differentiation program (
+Hba-a2, Hbb-bs, Hbb-bt, Slc4a1, Alas2, Ahsp, Epb42
+) without the S-phase histone signature seen in C-9.
+
+C-11
+
+Hepatoblasts
+
+Hepatoblasts / Fetal Hepatocytes
+
+High
+
+Afp, Alb, Ttr, Apoa1, Serpina1b
+
+Classic fetal liver parenchymal signature combining alpha-fetoprotein (
+Afp
+), albumin (
+Alb
+), transthyretin (
+Ttr
+), apolipoproteins (
+Apoa1, Apoa2
+), and coagulation factors (
+Fga, Fgb
+).
+
+C-12
+
+Neural Progenitors
+
+Neural Progenitors / Radial Glia
+
+High
+
+Msi1, Sox2, Neurog2, Hes5, Eomes
+
+Defined by neural stem/progenitor maintenance factors (
+Sox2, Msi1, Hes5, Nfia/b
+) alongside neurogenic and intermediate progenitor markers (
+Neurog2, Eomes, Foxg1
+).
+
+C-13
+
+CNS Neurons
+
+Maturing CNS Neurons (Excitatory / Projection)
+
+High
+
+Dcx, Ncam1, Gap43, Syp, Snap25
+
+Post-mitotic neuronal differentiation and synaptogenesis markers (
+Dcx, Tubb2b, Gap43, L1cam, Syp, Snap25
+) lacking progenitor markers (
+Sox2, Msi1
+).
+
+C-14
+
+GABAergic Neurons
+
+GABAergic Interneurons / Ganglionic Eminence Neuroblasts
+
+High
+
+Gad2, Dlx2, Dlx5, Sp9, Dcx
+
+Strong ventral telencephalic/interneuron fate determinants (
+Dlx2, Dlx5, Sp9, Meis2
+) and GABAergic enzyme 
+Gad2
+ paired with immature neuronal markers (
+Dcx, Sox11
+).
+
+C-15
+
+Sensory Neurons
+
+Peripheral Sensory Neurons (DRG / Cranial Ganglia)
+
+High
+
+Nefl, Nefm, Prph, Ntrk1, Isl1
+
+Classic peripheral nervous system signature featuring peripherin (
+Prph
+), neurofilaments (
+Nefl, Nefm
+), nociceptive receptor 
+Ntrk1
+ (TrkA), and sensory ganglion transcription factors (
+Isl1, Pou4f1, Tlx3
+).
+
+C-16
+
+Megakaryocytes
+
+Megakaryocytes / Platelets
+
+High
+
+Pf4, Itga2b, Itgb3, Tubb1, Mpl
+
+Definitive megakaryocyte/platelet markers including platelet factor 4 (
+Pf4
+), integrin αIIbβ3 (
+Itga2b, Itgb3
+), thrombopoietin receptor 
+Mpl
+, and 
+Vwf
+.
+
+C-17
+
+Foregut Epithelium
+
+Foregut / Pulmonary & Pharyngeal Endoderm Epithelium
+
+High
+
+Epcam, Nkx2-1, Foxa1, Shh, Cldn6
+
+Endodermal/epithelial identity (
+Epcam, Cdh1, Krt18, Cldn6
+) paired with foregut/respiratory-thyroid patterning transcription factors (
+Nkx2-1, Foxa1, Grhl2
+) and 
+Shh
+.
+
+Map these cell types to the Leiden clusters.
+
+```
+remap = {
+    'C-0': 'Epidermal Epithelium',
+    'C-1': 'Limb / Cranial Mesenchyme',
+    'C-2': 'Fetal Fibroblasts',
+    'C-3': 'Skeletal Muscle',
+    'C-4': 'Interstitial Fibroblasts',
+    'C-5': 'Endothelial Cells',
+    'C-6': 'Visceral Mesenchyme',
+    'C-7': 'Chondrocytes',
+    'C-8': 'Macrophages',
+    'C-9': 'Proliferating Erythroblasts',
+    'C-10': 'Maturing Erythrocytes',
+    'C-11': 'Hepatoblasts',
+    'C-12': 'Neural Progenitors',
+    'C-13': 'CNS Neurons',
+    'C-14': 'GABAergic Neurons',
+    'C-15': 'Sensory Neurons',
+    'C-16': 'Megakaryocytes',
+    'C-17': 'Foregut Epithelium',
+}
+
+adata.obs['celltype_fine'] = adata.obs['leiden'].astype(str).replace(remap)
+```
+
+We’ll reduce this higher-resolution (n=18) list to smaller number (n=10) of broad cell types which can come in handy for some downstream analyses.
+
+Python Code
+
+```
+repl
+broad_map = {
+    # Epithelial & Parenchymal
+    'Epidermal Epithelium': 'Epithelial',
+    'Foregut Epithelium': 'Epithelial',
+    'Hepatoblasts': 'Hepatoblasts',
+    # Mesenchymal, Stromal & Skeletal
+    'Limb / Cranial Mesenchyme': 'Mesenchymal / Stromal',
+    'Fetal Fibroblasts': 'Mesenchymal / Stromal',
+    'Interstitial Fibroblasts': 'Mesenchymal / Stromal',
+    'Visceral Mesenchyme': 'Mesenchymal / Stromal',
+    'Chondrocytes': 'Chondrocytes',
+    # Muscle & Vascular
+    'Skeletal Muscle': 'Skeletal Muscle',
+    'Endothelial Cells': 'Endothelial',
+    # Nervous System
+    'Neural Progenitors': 'Neural',
+    'CNS Neurons': 'Neural',
+    'GABAergic Neurons': 'Neural',
+    'Sensory Neurons': 'Neural',
+    # Hematopoietic & Immune
+    'Proliferating Erythroblasts': 'Erythroid',
+    'Maturing Erythrocytes': 'Erythroid',
+    'Megakaryocytes': 'Megakaryocytes',
+    'Macrophages': 'Immune',
+}
+
+adata.obs['celltype_broad'] = adata.obs['celltype_fine'].replace(broad_map)
+```
+
+Which provides 18 broad cell types and 32 fine cell types.
+
+Save the results to disk.
+
+R Code
+
+```
+filename = os.path.join(r.analysis_dir, "anndata-6-celltypes.h5ad")
+adata.write_h5ad(
+  filename,
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+5.2
+ Cell Type Visualization
+
+In this section, we’ll plot the broad and fine resolution cell types in XY and UMAP space.
+
+5.2.1
+ Broad cell types
+
+R Code
+
+```
+# define colors semi-manually instead of using the default colors
+column <- 'celltype_broad'
+column_levels <- levels(py$adata$obs[[column]])
+n_levels <- length(column_levels)
+
+if(n_levels<27){
+  colors_use <- pals::alphabet(n_levels)
+} else if(n < 53){
+  colors_use <- c(pals::alphabet(26), pals::alphabet2(n_levels-26))
+} else {
+  stop("consider fewer groups")
+}
+
+names(colors_use) <- column_levels
+
+colors_use['Skeletal Muscle'] = "#6DBE81"
+colors_use['Mesenchymal / Stromal'] = "#E6B94E"
+
+     
+            
+# saving colors for later
+results_list[['celltype_broad_names']] <- names(colors_use)
+results_list[['celltype_broad_colors']] <- as.character(colors_use)
+saveRDS(results_list, results_list_file)
+```
+
+Plot the cells in XY space and UMAP space and color based on 
+celltype_broad
+.
+
+R Code
+
+```
+1group_prefix <- "broad"
+
+ct_assets_dir <- file.path(analysis_asset_dir, "ct")
+
+# XY (global only)
+plotDots(py$adata, color_by='celltype_broad',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8, 
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# XY (facets only)
+plotDots(py$adata, color_by='celltype_broad',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# UMAP (global only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='celltype_broad',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 2
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8,
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # guides(color = guide_legend(
+                #   title="Cell Type",
+                #   override.aes = list(size = 3) ) ), 
+                theme(legend.position = "none")
+              )
+            )
+
+# UMAP (facets only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='celltype_broad',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 2
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+            )
+```
+
+1
+
+in the plotting below, we will use this name to parse out files.
+
+Here are the overall (global) plots.
+
+Cell Type Broad - UMAP
+Cell Type Broad - XY
+
+Figure 5.3: UMAP with broad cell type in the full dataset.
+
+Figure 5.4: XY with broad cell type in the full dataset.
+
+And here are the facetted plots.
+
+Chondrocytes
+Endothelial
+Epithelial
+Erythroid
+Hepatoblasts
+Immune
+Megakaryocytes
+Neural
+Skeletal Muscle
+
+5.2.2
+ Fine cell types
+
+This section performs a similar routine as above but with the fine cell type classifications.
+
+For the fine cell types, we’ll create colors that are various shades of the parent type.
+
+R Code
+
+```
+broad_map <- unlist(py$broad_map)
+
+generate_fine_colors <- function(mapping, broad_colors, mode = "shades") {
+  groups <- split(names(mapping), mapping)
+  fine_colors <- c()
+  for (broad_name in names(groups)) {
+    subtypes <- groups[[broad_name]]
+    n <- length(subtypes)
+    base_col <- broad_colors[broad_name]
+    if (n == 1) {
+      cols <- base_col
+      names(cols) <- subtypes
+    } else {
+      if (mode == "shades") {
+        ramp_func <- colorRampPalette(c(
+          adjustcolor(base_col, transform=diag(c(1,1,1,1))*1.4), # Lighten
+          base_col,
+          adjustcolor(base_col, transform=diag(c(1,1,1,1))*0.6)  # Darken
+        ))
+        cols <- ramp_func(n)
+      } else {
+        ramp_func <- colorRampPalette(c("#FFFFFF", base_col, "#000000"))
+        cols <- ramp_func(n + 2)[2:(n + 1)]
+      }
+      names(cols) <- subtypes
+    }
+    fine_colors <- c(fine_colors, cols)
+  }
+  return(fine_colors)
+}
+
+fine_colors <- generate_fine_colors(broad_map, colors_use)
+
+fine_colors[['Limb / Cranial Mesenchyme']] <- "#C7C043" # manual adjustment
+
+results_list[['celltype_fine_names']] <- names(fine_colors)
+results_list[['celltype_fine_colors']] <- as.character(fine_colors)
+
+saveRDS(results_list, results_list_file)
+```
+
+R Code
+
+```
+group_prefix <- "fine"
+
+ct_assets_dir <- file.path(analysis_asset_dir, "ct")
+
+fine_colors <- results_list[['celltype_fine_colors']]
+names(fine_colors) <- results_list[['celltype_fine_names']]
+
+# XY (global only)
+plotDots(py$adata, color_by='celltype_fine',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 400,
+                  width = 8, 
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = fine_colors),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# XY (facets only)
+plotDots(py$adata, color_by='celltype_fine',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = fine_colors),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# UMAP (global only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='celltype_fine',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 2
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 400,
+                  width = 8,
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = fine_colors),
+                # guides(color = guide_legend(
+                #   title="Cell Type",
+                #   override.aes = list(size = 3) ) ), 
+                theme(legend.position = "none")
+              )
+            )
+
+# UMAP (facets only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='celltype_fine',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 2
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = fine_colors),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+            )
+```
+
+Cell Type Fine - UMAP
+Cell Type Fine - XY
+
+Figure 5.5: UMAP with fine cell type labels.
+
+Figure 5.6: XY with fine cell type labels.
+
+And here are the facetted plots.
+
+Chondrocytes
+CNS Neurons
+Endothelial Cells
+Epidermal Epithelium
+Fetal Fibroblasts
+Foregut Epithelium
+GABAergic Neurons
+Hepatoblasts
+Interstitial Fibroblasts
+Macrophages
+Maturing Erythrocytes
+Megakaryocytes
+Neural Progenitors
+Proliferating Erythroblasts
+Sensory Neurons
+Skeletal Muscle
+Visceral Mesenchyme
+
+5.3
+ Integration with Spatial Domains
+
+Let’s combine the cell type composition and the Novae spatial domains identities to infer functional domains.
+
+Fetch the domain information from the previous output.
+
+Python Code
+
+```
+focal_domain_resolution = 'novae_domains_11'
+
+if 'adata_domains' not in dir():
+  filename = os.path.join(r.analysis_dir, "anndata-3-novae.h5ad")
+  adata_domains = ad.read_h5ad(filename, backed='r')
+
+meta_domains = adata_domains.obs.copy()
+columns_to_copy = [focal_domain_resolution]
+
+adata.obs[columns_to_copy] = meta_domains[columns_to_copy]
+```
+
+Create a contingency table for the domain and cell type assignments.
+
+R Code
+
+```
+focal_domain_resolution <- py$focal_domain_resolution
+focal_celltype_resolution <- "celltype_fine"
+
+df <- py$adata$obs %>% select(
+    all_of(focal_domain_resolution), 
+    all_of(focal_celltype_resolution))
+
+plot_data <- df %>% 
+  group_by(.data[[focal_domain_resolution]], 
+           .data[[focal_celltype_resolution]]) %>% 
+  summarise(count = n()) %>% 
+  mutate(proportion = count / sum(count))
+
+# Create the geom_tile plot
+p <- ggplot(plot_data, aes(x = .data[[focal_domain_resolution]],
+                           y = .data[[focal_celltype_resolution]], 
+                           fill = proportion)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = paste0(round(100*proportion, 3), "%")), color = "black", size=2) +
+  scale_fill_gradient(low = "white", high = "dodgerblue") +  # Set color scale
+  labs(y = "Cell Type", x = "Spatial Domain", fill = "Proportion") +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1)) 
+
+ggsave(p, filename = file.path(ct_dir, "contingency_table.png"), 
+       width=10, height=7, dpi=200)
+# write.table(plot_data, "./tmp.csv", col.names=T, row.names=F, quote=F)
+```
+
+Figure 5.7: The proportion of a given cell type found in each domain. For example, domain D1015 is comprised of 65.3% smooth muscle cells (SMCs).
+
+Combining each domain’s spatial layout with its top cell types gives us enough context to assign functional labels (
+Table 
+5.2
+). Broadly, the 11 domains separate the major organ systems and tissue layers of the developing embryo—isolating the fetal liver (D1008) and foregut/viscera (D1011), splitting the nervous system into ventricular progenitors (D994), cortical and subpallial forebrain regions (D960, D1006), and peripheral sensory ganglia (D998), and layering the musculoskeletal tissues from deep cartilage (D1010) and mesenchyme (D979, D1007) out to skeletal muscle (D1002) and the epidermis (D1012).
+
+Table 5.2: Functional names associated with each 
+novae
+ domain.
+
+Domain
+
+Inferred Biological Identity
+
+Top 3 Cell Types (Proportion)
+
+D1002
+
+Skeletal Musculature
+ — Trunk/body wall myotomes and axial muscle bundles interspersed with connective tissue
+
+Skeletal Muscle (54.8%), Fetal Fibroblasts (23.9%), Limb / Cranial Mesenchyme (8.9%)
+
+D1006
+
+Subpallial Forebrain / Ganglionic Eminences
+ — Ventral telencephalon/diencephalon (developing striatum/basal ganglia) and dorsal tectal margin
+
+GABAergic Neurons (51.2%), Neural Progenitors (29.4%), CNS Neurons (11.6%)
+
+D1007
+
+Deep Craniofacial & Limb Mesenchyme
+ — Broad undifferentiated mesenchyme of the head, neck, and proximal limb buds
+
+Limb / Cranial Mesenchyme (41.8%), Fetal Fibroblasts (25.4%), Chondrocytes (15.5%)
+
+D1008
+
+Fetal Liver (Hematopoietic Niche)
+ — Dense thoracoabdominal hepatic lobe dominated by erythropoiesis and hepatoblasts
+
+Proliferating Erythroblasts (47.9%), Maturing Erythrocytes (29.6%), Hepatoblasts (12.1%)
+
+D1010
+
+Cartilaginous Skeleton
+ — Segmented vertebral column, ribs, chondrocranium/skull base, and limb cartilage cores
+
+Chondrocytes (42.2%), Interstitial Fibroblasts (20.5%), Limb / Cranial Mesenchyme (15.0%)
+
+D1011
+
+Foregut & Visceral Stroma
+ — Pharyngeal, esophageal, and gastric endoderm surrounded by vascularized visceral mesenchyme
+
+Visceral Mesenchyme (46.3%), Foregut Epithelium (19.3%), Endothelial Cells (15.4%)
+
+D1012
+
+Surface Ectoderm & Subepidermal Mesenchyme
+ — Outer epidermal boundary and underlying subdermal mesenchyme
+
+Limb / Cranial Mesenchyme (43.4%), Epidermal Epithelium (27.8%), Fetal Fibroblasts (12.5%)
+
+D960
+
+Forebrain Cortical Mantle (Telencephalon)
+ — Post-mitotic rostral forebrain/cortical plate and olfactory bulb parenchyma
+
+CNS Neurons (94.2%), Endothelial Cells (3.4%), Neural Progenitors (0.7%)
+
+D979
+
+Chondrogenic Mesenchyme
+ — Condensed pre-cartilaginous mesenchyme of the limb buds, snout, and mandibular/pharyngeal arches
+
+Limb / Cranial Mesenchyme (67.3%), Chondrocytes (21.8%), Foregut Epithelium (3.7%)
+
+D994
+
+Neuroepithelial Ventricular Zone
+ — Proliferative progenitor lining along the brain ventricles
+
+Neural Progenitors (91.5%), Endothelial Cells (3.1%), Interstitial Fibroblasts (2.4%)
+
+D998
+
+Peripheral Sensory Ganglia & Nerves
+ — Segmented dorsal root ganglia, trigeminal/cranial ganglia, and nerve stroma
+
+Sensory Neurons (42.9%), Interstitial Fibroblasts (30.9%), Endothelial Cells (15.5%)
+
+Let’s add a new column in the metadata with these values.
+
+Python Code
+
+```
+domain_map = {
+    "D1002": "Skeletal Muscle",
+    "D1006": "Subpallial Forebrain",
+    "D1007": "Craniofacial Mesenchyme",
+    "D1008": "Fetal Liver",
+    "D1010": "Cartilage",
+    "D1011": "Foregut & Viscera",
+    "D1012": "Epidermis & Dermis",
+    "D960": "Cortical Mantle",
+    "D979": "Chondrogenic Mesenchyme",
+    "D994": "Ventricular Zone",
+    "D998": "Sensory Ganglia",
+}
+
+adata.obs['annotated_domain'] = adata.obs[focal_domain_resolution].map(domain_map)
+
+filename = os.path.join(r.analysis_dir, "anndata-7-domain_annotations.h5ad")
+adata.write_h5ad(
+  filename,
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+And while were at it, let’s plot the domains in XY space using 
+plotDots
+ with the new labels.
+
+R Code
+
+```
+domain_colors <- results_list[['novae_model_1_domain_colors']]
+names(domain_colors) <- results_list[['novae_model_1_domain_names']]
+  
+domain_map <- py$domain_map
+domain_map <- data.frame('domain_id' = names(domain_map), 
+                         'domain_description'=unlist(domain_map))
+
+domain_colors <- domain_colors[match(domain_map$domain_id, names(domain_colors))]
+domain_map$domain_color <- domain_colors
+
+results_list[['domain_colors']] <- domain_map
+saveRDS(results_list, results_list_file)
+
+colors_use <- domain_map$domain_color
+names(colors_use) <- domain_map$domain_description
+
+group_prefix <- "annotated_domain"
+
+plotDots(py$adata, color_by='annotated_domain',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = ct_assets_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8, 
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Spatial Domain",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+```
+
+Figure 5.8: XY with spatial domains.
+
+
+====================
+START OF FILE: data-ingestion.html
+====================
+
+R code
+
+```
+source("./preamble.R")
+reticulate::source_python("./preamble.py")
+analysis_dir <- file.path(getwd(), "analysis_results")
+input_dir <- file.path(analysis_dir, "input_files")
+output_dir <- file.path(analysis_dir, "output_files")
+analysis_asset_dir <- "./assets/analysis_results"
+qc_dir <- file.path(output_dir, "qc")
+if(!dir.exists(qc_dir)){
+  dir.create(qc_dir, recursive = TRUE)
+}
+results_list_file = file.path(analysis_dir, "results_list.rds")
+if(!file.exists(results_list_file)){
+  results_list <- list()
+  saveRDS(results_list, results_list_file)
+} else {
+  results_list <- readRDS(results_list_file)  
+}
+```
+
+Split the expression data into targets, negatives, and system controls. Read in the metadata and add columns that represent the slide position in micrometers.
+
+R code
+
+```
+tmp_dir <- "./tmp_dir"
+dir.create(tmp_dir, showWarnings = FALSE)
+flat_file_dir <- file.path(input_dir, "MWTx_FFPE_Embryo12Embryo14_S2_01Oct26_SR")
+expression_dt <- data.table::fread(
+  file.path(flat_file_dir, "MWTx_FFPE_Embryo12Embryo14_S2_01Oct26_SR_exprMat_file.csv.gz"),
+  tmpdir = tmp_dir)
+
+colnames(expression_dt)[
+  which(colnames(expression_dt) == "cell_ID")] <- 'cell'
+expression_dt <- expression_dt %>% 
+  arrange(fov, cell)
+expression_dt <- filter(expression_dt, cell!=0)
+
+expression_dt <- expression_dt %>% 
+  mutate('cell_ID' = paste0("c_1_", fov, "_", cell))
+cell_ids_vector_r <- expression_dt$cell_ID
+
+all_feature_names <- setdiff(
+  names(expression_dt), c("fov", "cell_ID", "cell"))
+
+neg_indices_r <- which(
+  startsWith(all_feature_names, "Negative") | 
+    startsWith(all_feature_names, "NegPr"))
+sys_indices_r <- which(
+  startsWith(all_feature_names, "System") | 
+    startsWith(all_feature_names, "False"))
+gene_indices_r <- which(!startsWith(all_feature_names, "Negative") &
+                          !startsWith(all_feature_names, "System") &
+                          !startsWith(all_feature_names, "NegPr") &
+                          !startsWith(all_feature_names, "False"))
+
+neg_probe_names_vector_r <- all_feature_names[neg_indices_r]
+sys_probe_names_vector_r <- all_feature_names[sys_indices_r]
+gene_probe_cols <- all_feature_names[gene_indices_r]
+
+neg_mat_r <- as.matrix(expression_dt[, ..neg_probe_names_vector_r])
+sys_mat_r <- as.matrix(expression_dt[, ..sys_probe_names_vector_r])
+gene_mat_r <- as.matrix(expression_dt[, ..gene_probe_cols])
+
+meta <- data.table::fread(
+  file.path(flat_file_dir, "MWTx_FFPE_Embryo12Embryo14_S2_01Oct26_SR_metadata_file.csv.gz"))
+
+meta$tmp <- meta$cell_ID
+meta$cell_ID <- meta$cell_id
+meta$cell_id <- meta$tmp
+meta$tmp <- NULL
+
+meta <- meta %>% arrange(fov, cell_id)
+um_per_px = 0.1203
+meta$x_slide_mm <- um_per_px*meta$CenterX_global_px/1e3
+meta$y_slide_mm <- um_per_px*meta$CenterY_global_px/1e3
+
+if(nrow(meta) != nrow(gene_mat_r)){
+  stop("Error. Check file inputs.")
+}
+
+fov_locations <- data.table::fread(
+  file.path(flat_file_dir, "MWTx_FFPE_Embryo12Embryo14_S2_01Oct26_SR_fov_positions_file.csv.gz"))
+nanoparquet::write_parquet(
+  fov_locations %>% select(FOV, x_global_mm, y_global_mm), 
+  file="./assets/interactives/fov_locations.parquet")
+```
+
+While the matrix and metadata information do not contain cell segmentation detail, it’s always a good idea to plot the cells in space to ensure they match our expected orientation.
+
+R code
+
+```
+p <- ggplot(data=meta) +
+  geom_point(
+    aes(x=x_slide_mm, y=y_slide_mm),
+    size=0.001, alpha=0.1) + 
+  coord_fixed() + theme_bw()
+
+ggsave(filename = file.path(qc_dir, "xy_cells_initial_lowres.png"), p,
+1       width=8, height=8, dpi=80, type = 'cairo')
+ggsave(filename = file.path(qc_dir, "xy_cells_initial_highres.png"), p,
+       width=8, height=8, dpi=400, type = 'cairo')
+```
+
+1
+
+I tend to plot lower-resolution versions of pngs to make the Quarto book light weight.
+
+Figure 
+1.1
+ confirms the expected orientation and alignment from the flat files.
+
+Figure 1.1: Spatial oreientation of cells.
+
+Create annData object.
+
+Python code
+
+```
+filename = os.path.join(r.analysis_dir, "anndata-0-initial.h5ad")
+
+if not os.path.exists(filename):
+  # 1 Initial construction
+  adata = ad.AnnData(
+    X=r.gene_mat_r,
+    obsm={'counts_neg': sp.sparse.csr_matrix(r.neg_mat_r), 'counts_sys': sp.sparse.csr_matrix(r.sys_mat_r)},
+    obs=r.meta, 
+    var=pd.DataFrame(index=r.gene_probe_cols),
+  )
+  adata.X = sp.sparse.csr_matrix(adata.X)
+  adata.uns['neg_col_names'] = r.neg_probe_names_vector_r
+  adata.uns['sys_col_names'] = r.sys_probe_names_vector_r
+  
+  # 2. add coordinates in the 'spatial' obsm
+1  coordinates = adata.obs[['x_slide_mm', 'y_slide_mm']].to_numpy()
+  adata.obsm['spatial'] = coordinates
+  
+  # 3. Save object to disk
+  adata.write_h5ad(
+      filename,
+      compression=hdf5plugin.FILTERS["zstd"],
+      compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+  )
+```
+
+1
+
+Some packages expect the xy coordinates as a numpy array in obsm.
+
+And that’s it! Our data have been converted into anndata format and now we’re ready to assess the quality.
+
+
+====================
+START OF FILE: index.html
+====================
+
+Preface
+
+In 
+The WTX Guide
+, we compared spatial transcriptomics analysis to navigating a new cosmic frontier. While our first expedition launched into human tissue, 
+Mission: Mus
+ puts our exploration towards 
+Mus musculus
+ following the release of the CosMx
+®
+ Mouse Whole Transcriptome (MWTX) panel.
+
+When we first updated 
+The WTX Guide
+ for the MWTX launch, we noted that the core analytical framework closely parallels human WTX workflows—from hybrid R/Python 
+AnnData
+ ingestion and 
+scPearsonPCA
+ dimensionality reduction to 
+novae
+ spatial domains. Rather than duplicating every conceptual deep dive or forcing you to sift through human-centric examples, 
+Mission: Mus
+ strips the workflow down to a focused, end-to-end field manual built specifically around mouse WTX data.
+
+What Changes on This Expedition
+
+Because the underlying statistical machinery remains consistent across species, this guide prioritizes executable mouse examples and highlights the specific places where a human WTX pipeline needs adjustment:
+
+FOV & Cell-Level QC:
+ Updating 
+runFOVQC
+ with mouse WTX barcode patterns (
+Mm_WTX
+) and tuning count, feature, and spatial Signal-to-Background Ratio (
+SBR
+) thresholds for mouse tissue morphology.
+
+Spatial Domains (
+novae
+):
+ Swapping human pretrained checkpoints for mouse-specific foundation models (such as 
+prism-oncology/novae-brain-0
+) prior to fine-tuning.
+
+Cell Typing:
+ Because pre-trained 
+HieraType
+ models are not yet available for mouse, this workflow pivots directly to unsupervised Leiden clustering, spatial visualization, and canonical MGI (
+TitleCase
+) marker gene annotation. An upcoming HieraType package is around the corner so stay tuned for an update.
+
+How to Use This Field Guide
+
+This book uses the same modular 
+Quarto
+ structure and hybrid 
+R + Python (
+reticulate
+)
+ architecture as 
+The WTX Guide
+, writing intermediate 
+.h5ad
+ objects and 
+results_list.rds
+ checkpoints to disk so you can jump directly into any chapter. It has abbreviated from the larger 
+WTX Guide
+ and users will find a higher code to text ratio. Whenever you want the full mathematical or conceptual background behind a step—such as UMAP parameter tuning, Pearson Residuals derivation, or bitwise QC flags—follow the cross-reference callouts back to the corresponding chapter in 
+The WTX Guide
+.
+
+Let’s jump in!
+
+
+====================
+START OF FILE: processing.html
+====================
+
+R code
+
+```
+source("./preamble.R")
+reticulate::source_python("./preamble.py")
+analysis_dir <- file.path(getwd(), "analysis_results")
+input_dir <- file.path(analysis_dir, "input_files")
+output_dir <- file.path(analysis_dir, "output_files")
+analysis_asset_dir <- "./assets/analysis_results"
+qc_dir <- file.path(output_dir, "qc")
+if(!dir.exists(qc_dir)){
+  dir.create(qc_dir, recursive = TRUE)
+}
+pp_dir <- file.path(output_dir, "processing")
+if(!dir.exists(pp_dir)){
+  dir.create(pp_dir, recursive = TRUE)
+}
+results_list_file = file.path(analysis_dir, "results_list.rds")
+if(!file.exists(results_list_file)){
+  results_list <- list()
+  saveRDS(results_list, results_list_file)
+} else {
+  results_list <- readRDS(results_list_file)  
+}
+source("./helpers.R") # contains the plotDots function
+```
+
+Load the data.
+
+Python Code
+
+```
+adata = ad.read_h5ad(os.path.join(r.analysis_dir, "anndata-1-qc-filtered.h5ad"))
+```
+
+3.1
+ Two pre-processing workflows
+
+In 
+The Guide
+ we ran two alternative workflows (scanpy only and scanpy + R’s scPearsonPCA). We’ll run those two workflows here too to compare.
+
+Python Code
+
+```
+adata.layers["counts"] = adata.X.copy()
+
+1sc.experimental.pp.highly_variable_genes(
+    adata,
+    flavor='pearson_residuals',
+2    n_top_genes=4000,
+    layer='counts'
+)
+```
+
+1
+
+the pearson_residuals ‘flavor’ implement in this function is not the same as the pearson residuals 
+normalization method
+ (see below).
+
+2
+
+generally 3000-5000 is a good starting point here.
+
+Total Counts Workflow
+Pearson Residuals Workflow
+
+Workflow: Total counts-based normalization > log transformation > PCA
+
+Python Code
+
+```
+sc.pp.normalize_total(adata)
+sc.pp.log1p(adata) # -> adata.X
+adata.layers['TC'] = adata.X.copy()
+
+# Subset to HVGs and get PCs
+adata_hvg = adata[:, adata.var.highly_variable].copy()
+sc.pp.scale(adata_hvg) # -> adata.X
+sc.tl.pca(adata_hvg, svd_solver='auto') 
+adata.obsm['X_pca_TC'] = adata_hvg.obsm['X_pca']
+```
+
+Run UMAP and Leiden with the top 40 PCs.
+
+Python Code
+
+```
+sc.pp.neighbors(adata, n_neighbors=35, n_pcs=40, metric = 'cosine',
+  use_rep='X_pca_TC', key_added='neighbors_TC')
+
+UMAP = sc.tl.umap(adata, min_dist=0.05, spread=1.8, neighbors_key='neighbors_TC', copy=True)
+
+adata.obsm['umap_TC'] = UMAP.obsm['X_umap']
+adata.uns['umap_TC_params'] = UMAP.uns['umap']
+
+sc.tl.leiden(adata, resolution=0.3, 
+  key_added='leiden_tc', flavor='igraph', 
+  n_iterations=2, neighbors_key='neighbors_TC')
+```
+
+Workflow: Py to R > scPearsonPCA
+
+The 
+scPearsonPCA
+ package estimates the PCs of the PR data without computing and storing a dense normalized matrix. Since it is written in R, we’ll add it to this workflow via 
+reticulate
+ after converting a few objects.
+
+Python Code
+
+```
+total_counts_per_cell = adata.layers['counts'].sum(axis=1)
+total_counts_per_cell = np.asarray(total_counts_per_cell).flatten()
+
+total_counts_per_target = adata.layers['counts'].sum(axis=0)
+total_counts_per_target = np.asarray(total_counts_per_target).flatten()
+
+target_frequencies = total_counts_per_target / total_counts_per_target.sum()
+
+adata_hvg = adata[:, adata.var.highly_variable].copy()
+hvgs_counts = adata_hvg.layers['counts'].copy().astype(np.int64)
+```
+
+Convert relevant data to R.
+
+R Code
+
+```
+library(Matrix)
+hvgs_counts <- py$hvgs_counts
+rownames(hvgs_counts) <- py$adata_hvg$obs_names$to_list()
+colnames(hvgs_counts) <- py$adata_hvg$var_names$to_list()
+
+# the approach we use below expects a sparse matrix with genes (rows) by cells (columns)
+t_hvgs_counts <- Matrix::t(hvgs_counts)
+t_hvgs_counts <- as(t_hvgs_counts, "CsparseMatrix")
+```
+
+Install the scPearsonPCA package (and remotes), if needed.
+
+R Code
+
+```
+remotes::install_github("Nanostring-Biostats/CosMx-Analysis-Scratch-Space",
+                         subdir = "_code/scPearsonPCA", ref = "Main")
+```
+
+Run Seurat-style PCA using scPearsonPCA.
+
+R Code
+
+```
+library(scPearsonPCA)
+
+total_counts_per_cell <- py$total_counts_per_cell
+
+target_frequencies <- py$target_frequencies
+names(target_frequencies) <- py$adata$var_names$to_list()
+
+pcaobj <- sparse_quasipoisson_pca_seurat(
+              x = t_hvgs_counts,
+              totalcounts = total_counts_per_cell,
+              grate = target_frequencies[rownames(t_hvgs_counts)],
+              scale.max = 10,
+              do.scale = TRUE,
+              do.center = TRUE,
+              ncores = 5
+          )
+pca <- pcaobj$reduction.data@cell.embeddings
+```
+
+Add these PCs to the annData object in Python. Run UMAP and Leiden with the top 40 PCs.
+
+Python Code
+
+```
+adata.obsm["X_pca_pr"] = r.pca
+
+sc.pp.neighbors(adata, n_neighbors=40, n_pcs=20, metric = 'cosine',
+  use_rep='X_pca_pr', key_added='neighbors_pr')
+
+UMAP = sc.tl.umap(adata, min_dist=0.05, spread=1.8, neighbors_key='neighbors_pr', copy=True)
+adata.obsm['umap_pr'] = UMAP.obsm['X_umap']
+adata.uns['umap_pr_params'] = UMAP.uns['umap']
+
+sc.tl.leiden(adata, resolution=0.3, 
+  key_added='leiden_pr', flavor='igraph', 
+  n_iterations=2, neighbors_key='neighbors_pr')
+```
+
+Save the annData object.
+
+Python Code
+
+```
+adata.write_h5ad(
+  os.path.join(r.analysis_dir, "anndata-2-leiden.h5ad"),
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+3.2
+ Visualizations
+
+Python Code
+
+```
+import matplotlib.pyplot as plt
+sc.settings.figdir = r.pp_dir
+save_dir = r.pp_dir
+
+adata.obs['log10_nCount_RNA'] = np.log10(adata.obs['nCount_RNA'] + 1)
+adata.obs['qcflag'] = adata.obs['qcflag'].astype('category')
+
+fig, ((ax1, ax2), (ax3, ax4), (ax5, ax6)) = plt.subplots(3, 2, figsize=(15, 10))
+
+sc.pl.embedding(adata,
+                basis='umap_TC',
+                color='leiden_tc',
+                title='Total Counts (leiden_tc)',
+                palette=sc.pl.palettes.default_20,
+                ax=ax1,
+                show=False)
+
+sc.pl.embedding(adata,
+                basis='umap_pr',
+                color='leiden_pr',
+                title='Pearson Residuals (leiden_pr)',
+                palette=sc.pl.palettes.default_20,
+                ax=ax2,
+                show=False)
+                
+sc.pl.embedding(adata,
+                basis='umap_TC',
+                color='log10_nCount_RNA',
+                title='Total Counts (log10_nCount_RNA)',
+                ax=ax3,
+                show=False)
+
+sc.pl.embedding(adata,
+                basis='umap_pr',
+                color='log10_nCount_RNA',
+                title='Pearson Residuals (log10_nCount_RNA)',
+                ax=ax4,
+                show=False)
+
+sc.pl.embedding(adata,
+                basis='umap_TC',
+                color='qcflag',
+                title='Total Counts (FOV QC Flag)',
+                palette=sc.pl.palettes.default_20,
+                ax=ax5,
+                show=False)
+
+sc.pl.embedding(adata,
+                basis='umap_pr',
+                color='qcflag',
+                title='Pearson Residuals (FOV QC Flag)',
+                palette=sc.pl.palettes.default_20,
+                ax=ax6,
+                show=False)
+
+plt.tight_layout()
+filename = "umap_umap_compare.png"
+save_path = os.path.join(save_dir, filename)
+plt.savefig(save_path)          
+```
+
+Figure 3.1: UMAP with Leiden clusters from total counts normalization (left) and scPearsonPCA PCs (right). Note that a given cluster label in one plot is not the same as that label in the other plot. Top: Leiden clusters. Middle: cells colored by their total counts. Bottom: cells colored by their QC flag (0 = no flag; 32 = FOV flag; no other flaggeed cells were processed).
+
+We can compare which combination of Leiden clusters a given cell was assigned to:
+
+```
+import pandas as pd
+import seaborn as sns
+
+crosstab = pd.crosstab(
+    adata.obs['leiden_tc'],
+    adata.obs['leiden_pr']
+)
+
+crosstab_norm = crosstab.div(crosstab.sum(axis=1), axis=0)
+
+plt.figure(figsize=(12, 10))
+sns.heatmap(
+    crosstab_norm,
+    annot=True,
+    fmt=".2f", cmap="viridis",
+    linewidths=.5
+)
+
+plt.title("Comparison of Leiden clusters derived from TC or PR workflows", fontsize=16)
+plt.ylabel("Total Counts (leiden_tc)", fontsize=12)
+plt.xlabel("Pearson Residuals (leiden_pr)", fontsize=12)
+filename = "leiden_compare_crosstab.png"
+save_path = os.path.join(save_dir, filename)
+plt.savefig(save_path)     
+```
+
+Figure 3.2: Proportion of cells classified with the pure scanpy-based approach compared to the scPearsonPCA-based appraoch.
+
+For the remainder of this chapter, I will focus on the PR-based method.
+
+R Code
+
+```
+# define colors semi-manually instead of using the default colors
+column <- 'leiden_pr'
+meta <- py$adata$obs
+column_levels <- unique(meta[[column]])
+n_levels <- length(column_levels)
+
+if(n_levels<27){
+  colors_use <- pals::alphabet(n_levels)
+} else if(n < 53){
+  colors_use <- c(pals::alphabet(26), pals::alphabet2(n_levels-26))
+} else {
+  stop("consider fewer groups")
+}
+
+names(colors_use) <- column_levels
+
+# saving colors for later
+results_list[['leiden_global_names']] <- names(colors_use)
+results_list[['leiden_global_colors']] <- as.character(colors_use)
+saveRDS(results_list, results_list_file)
+```
+
+Plot the cells in XY space and UMAP space and color based on 
+leiden_pr
+.
+
+R Code
+
+```
+1group_prefix <- "leiden"
+
+pp_assets_dir <- file.path(analysis_asset_dir, "preprocessing")
+
+# XY (global only)
+plotDots(py$adata, color_by='leiden_pr',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  geom_label_params = list(
+                    size = 7
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = pp_assets_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8, 
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"),
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Leiden (PR)",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# XY (facets only)
+plotDots(py$adata, color_by='leiden_pr',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  scale_bar_params = list(
+                    location = c(5, 6),
+                    width = 2,
+                    n = 3,
+                    height = 0.1,
+                    scale_colors = c("black", "grey30"),
+                    label_nudge_y = -0.3
+                  ),
+                  directory = pp_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (mm)"),
+                ylab("Y (mm)"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # theme(legend.position = c(0.8, 0.4)),
+                guides(color = guide_legend(
+                  title="Leiden (PR)",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+
+# UMAP (global only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='leiden_pr',
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 4
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = pp_assets_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8,
+                  height = 8,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                # guides(color = guide_legend(
+                #   title="Cell Type",
+                #   override.aes = list(size = 3) ) ), 
+                theme(legend.position = "none")
+              )
+            )
+
+# UMAP (facets only)
+plotDots(py$adata, 
+              obsm_key = "umap_pr",
+              color_by='leiden_pr',
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001, alpha=0.1
+                  ),
+                  geom_label_params = list(
+                    size = 2
+                  ),
+                  labels_on_plot = data.frame(),
+                  directory = pp_assets_dir,
+                  fileType = "png",
+                  dpi = 100,
+                  width = 5,
+                  height = 5,
+                  prefix=group_prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("UMAP 1"),
+                ylab("UMAP 2"), 
+                coord_fixed(),
+                scale_color_manual(values = colors_use),
+                guides(color = guide_legend(
+                  title="Cell Type",
+                  override.aes = list(size = 3) ) )
+              )
+            )
+```
+
+1
+
+in the plotting below, we will use this name to parse out files.
+
+Here are the overall (global) plots.
+
+Leiden - UMAP
+Leiden - XY
+
+Figure 3.3: UMAP with Leiden (PR-based) cells.
+
+Figure 3.4: XY with Leiden (PR-based) cells.
+
+0
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+14
+15
+16
+17
+
+
+====================
+START OF FILE: quality-processing.html
+====================
+
+R code
+
+```
+source("./preamble.R")
+reticulate::source_python("./preamble.py")
+analysis_dir <- file.path(getwd(), "analysis_results")
+input_dir <- file.path(analysis_dir, "input_files")
+output_dir <- file.path(analysis_dir, "output_files")
+analysis_asset_dir <- "./assets/analysis_results"
+qc_dir <- file.path(output_dir, "qc")
+if(!dir.exists(qc_dir)){
+  dir.create(qc_dir, recursive = TRUE)
+}
+results_list_file = file.path(analysis_dir, "results_list.rds")
+if(!file.exists(results_list_file)){
+  results_list <- list()
+  saveRDS(results_list, results_list_file)
+} else {
+  results_list <- readRDS(results_list_file)  
+}
+
+get_meta <- function(adata = py$adata) {
+  tmp <- tempfile(fileext = ".csv")
+  on.exit(unlink(tmp), add = TRUE)
+  
+  adata$obs$to_csv(tmp)
+  df <- read.csv(tmp, row.names = 1, check.names = FALSE, stringsAsFactors = FALSE)
+  return(df)
+}
+```
+
+Load the dataset we generated in 
+Chapter 1
+.
+
+R Code
+
+```
+py$adata <- py$ad$read_h5ad(py$os$path$join(analysis_dir, "anndata-0-initial.h5ad"))
+```
+
+2.1
+ FOV QC
+
+Convert data to R.
+
+Python Code
+
+```
+meta = adata.obs.copy()
+# r.meta = r.as.data.frame(meta)
+expr = adata.X.astype('float64')
+```
+
+Run the 
+runFOVQC
+ routine. The 
+source
+ call below will load several functions into memory. Since this dataset is from MWTX, we’ll use the barcode patterns from 
+Mm_WTX
+.
+
+R Code
+
+```
+# meta = get_meta()
+
+# source the necessary functions:
+source("https://raw.githubusercontent.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/Main/_code/FOV%20QC/FOV%20QC%20utils.R") 
+
+allbarcodes <- readRDS(url("https://github.com/Nanostring-Biostats/CosMx-Analysis-Scratch-Space/raw/Main/_code/FOV%20QC/barcodes_by_panel.RDS"))
+
+1results_list[['barcodes']] <- allbarcodes['Mm_WTX']
+saveRDS(results_list, results_list_file)
+```
+
+1
+
+Be sure this is set to mouse: Mm_WTX
+
+Fun FOV QC and save results to disk.
+
+Plot the flagged FOVs in R simply with 
+mapFlaggedFOVs(res)
+ function to get the spatial layout of any FOVs that were flagged.
+
+Figure 2.1: Spatial location of the flagged FOVs.
+
+For the targets that were flagged, plot how many FOVs they were flagged in.
+
+R Code
+
+```
+flagged_genes <- res$flagged_fov_x_gene[,2]
+1flagged_genes <- flagged_genes[!is.na(flagged_genes)]
+flagged_genes <- as.data.frame(rev(sort(table(flagged_genes))))
+colnames(flagged_genes)[1] <- 'target'
+
+df <- data.frame(target=py$adata$var_names$to_list())
+df <- merge(df, flagged_genes, by="target", all.x=TRUE, all.y=FALSE)
+df$Freq[is.na(df$Freq)] <- 0L
+
+py$adata$var['fov_qc_flagged'] <- as.integer(df$Freq)
+
+p <- ggplot(flagged_genes, aes(x = factor(Freq), fill = factor(Freq))) +
+  geom_bar() +
+  geom_text(stat='count', aes(label=after_stat(count)), vjust=-0.5) +
+  labs(x = "Number of FOVs", y = "Number of Flagged Genes") +
+  theme_minimal() +
+  scale_x_discrete(breaks = 1:13) + 
+  theme(legend.position = "none")
+
+ggsave(p, filename=file.path(qc_dir, "genes_impacted_in_flagged_fovs.png"),
+       width=4, height=5, dpi=150, type="cairo")
+```
+
+1
+
+A value of NA here means the gene in a given FOV was 
+not
+ flagged.
+
+Figure 2.2: Number of targets impacted in a given number of FOVs.
+
+In 
+Figure 
+2.2
+, there are only a few genes (162) that were flagged in three FOVs. If we found a set of genes that were systematically flagged in many FOVs, we may consider removing the impacted FOVs.
+
+Finer-scale diagnostics:
+
+Figure 2.3: Number of genes impacted in a given number of FOVs.
+
+These flagged FOVs are sparse and few and along the perimeter. Removing them will probably have littel impact on downstream steps so let’s go ahead and remove them.
+
+R Code
+
+```
+fovqcflag <- ifelse(reticulate::py_to_r(py$meta[["fov"]]) %in% as.numeric(res$flaggedfovs), 1, 0)
+```
+
+Python Code
+
+```
+adata.obs['fovqcflag'] = [x == 1.0 for x in r.fovqcflag]
+```
+
+2.2
+ Cell-level QC
+
+2.2.1
+ Counts and Features
+
+```
+meta <- py$adata$obs
+counts_min_threshold <- round(10^(mean(log10(meta$nCount_RNA)) - 2.5*sd(log10(meta$nCount_RNA))))
+features_min_threshold <- round(10^(mean(log10(meta$nFeature_RNA)) - 2.5*sd(log10(meta$nFeature_RNA))))
+counts_max_threshold <- round(10^(mean(log10(meta$nCount_RNA)) + 2.5*sd(log10(meta$nCount_RNA))))
+features_max_threshold <- round(10^(mean(log10(meta$nFeature_RNA)) + 2.5*sd(log10(meta$nFeature_RNA))))
+
+results_list['counts_min_threshold'] = counts_min_threshold
+results_list['features_min_threshold'] = features_min_threshold
+results_list['counts_max_threshold'] = counts_max_threshold
+results_list['features_max_threshold'] = features_max_threshold
+
+meta$counts_filter <- ifelse(
+  meta$nFeature_RNA >= features_min_threshold & 
+         meta$nFeature_RNA <= features_max_threshold & 
+         meta$nCount_RNA >= counts_min_threshold & 
+         meta$nCount_RNA <= counts_max_threshold
+  , "pass", "filtered")
+
+results_list['prop_counts_based_filter'] <- sum(meta$counts_filter=="pass") / nrow(meta)
+saveRDS(results_list, results_list_file)
+
+library(scales)
+p <- ggplot(
+  data = meta,
+  aes(x=nFeature_RNA, y=nCount_RNA, color=counts_filter)) + 
+  geom_point(alpha=0.002, pch=".") +
+  scale_color_manual(values=c("pass"="dodgerblue", "filtered"="darkorange")) +
+  geom_vline(xintercept = c(features_min_threshold, features_max_threshold), lty="dotted") + 
+  geom_hline(yintercept = c(counts_min_threshold, counts_max_threshold), lty="dotted") + 
+  scale_x_log10(
+    breaks = trans_breaks("log10", function(x) 10^x),
+    labels = trans_format("log10", math_format(10^.x))
+  ) +
+  scale_y_log10(
+    breaks = trans_breaks("log10", function(x) 10^x),
+    labels = trans_format("log10", math_format(10^.x))
+  ) + 
+  theme_minimal() + 
+  coord_fixed() + 
+  theme(legend.position = "none")
+  
+p <- ggMarginal(p, type = "density")
+
+ggsave(filename = file.path(qc_dir, "qc_joint_distribution.png"), p,
+       width=8, height=8, type = 'cairo')
+
+p1 <- ggplot(
+      data=meta, 
+      aes(x=nCount_RNA)) + 
+      geom_density(alpha=0.01) + 
+      # scale_x_log10() +
+      theme_minimal() + 
+      geom_vline(xintercept = c(counts_min_threshold, counts_max_threshold), lty="dotted") 
+
+ggsave(filename = file.path(qc_dir, "qc_dist_counts.png"), p1,
+       width=8, height=8, type = 'cairo')
+
+p2 <- ggplot(
+      data=meta, 
+      aes(x=nFeature_RNA)) + 
+      geom_density(alpha=0.01) + 
+      # scale_x_log10() +
+      theme_minimal() + 
+      geom_vline(xintercept = c(features_min_threshold, features_max_threshold), lty="dotted") 
+
+ggsave(filename = file.path(qc_dir, "qc_dist_features.png"), p2,
+       width=8, height=8, type = 'cairo')
+
+p3 <- ggplot(
+        data=meta) +
+      geom_point(
+        aes(x=x_slide_mm, y=y_slide_mm, color=counts_filter),
+        size=0.001, alpha=0.02) + 
+      coord_fixed() + theme_bw() + 
+      scale_color_manual(values=c("pass"="dodgerblue", "filtered"="darkorange")) + facet_wrap(~counts_filter) + 
+      guides(color = guide_legend(override.aes = list(size = 7, alpha = 1)))
+
+ggsave(filename = file.path(qc_dir, "qc_xy_flagged.png"), p3,
+       width=8, height=8, type = 'cairo')
+```
+
+The tabs below show the summary plots. Based on the distributions, the following thresholds we derived from the data: min counts = 425, max counts = 15388, min features = 319, max features = 6934. This removes about 2% of the data. The spatial layout of these flagged cells shows some concentration along the perimeter and epithelial regions. No concentration within FOVs were observed (
+Figure 
+2.7
+).
+
+Transcripts per cell
+Features per cell
+Joint Distribution
+Spatial Arrangement of flagged cells
+
+```
+render(file.path(analysis_asset_dir, "qc"), "qc_dist_counts.png", qc_dir, overwrite=TRUE)
+```
+
+Figure 2.4: Distribution of transcripts per cell.
+
+Figure 2.5: Distribution of features per cell.
+
+Figure 2.6: Joint distribution of targets (features vs counts).
+
+Figure 2.7: Spatial arrangement of flagged cells.
+
+2.2.2
+ (Optional) Cells Near FOV Borders
+
+In this particular dataset, 6.2% of the cells were located on the border of FOVs (
+i.e.
+, touching the FOV edge). This is a minority of cells that in the analysis as a whole shouldn’t affect downstream analyses. For this reason this step is optional.
+
+Within the metadata there is a column named 
+SplitRatioToLocal
+. For cells that are adjacent to the FOV boundaries, the 
+SplitRatioToLocal
+ metric measures the cell area relative to the mean area of cells in the FOVs. For 
+0 < SplitRatioToLocal < 1
+, the cell is smaller than average and for 
+SplitRatioToLocal > 1
+ the cell is larger than average. A value of 0 means the cell is not along the border. Let’s plot the distribution of boarder abutting cells (
+i.e.
+, 
+SplitRatioToLocal > 0
+) and tentatively choose a cutoff of SplitRatioToLocal = 0.5 which translates to removing cells that are 0.5 (50%) the average cell size. Since this is a ratio, we’ll plot in log2 space (
+log2(SplitRatioToLocal) < -1
+).
+
+R Code
+
+```
+results_list['SplitRatioToLocalThreshold'] <- 0.5
+saveRDS(results_list, results_list_file)
+
+# meta <- py$adata$obs
+
+library(patchwork)
+library(scales)
+
+p_detail <- ggplot(
+    data = meta %>% filter(SplitRatioToLocal != 0), 
+    aes(x = log2(SplitRatioToLocal))) + 
+    geom_histogram(bins = 100, fill = "steelblue") +
+    labs(
+      x = expression(log[2]("SplitRatioToLocal")),
+      y = "Number of FOV border cells"
+    ) + 
+    theme_minimal() + 
+    geom_vline(xintercept = log2(results_list[['SplitRatioToLocalThreshold']]), 
+               color = "darkorange", lty = "dashed")
+pie_data <- meta %>%
+  mutate(Category = if_else(SplitRatioToLocal > 0, "Border cell", "Non-border cell")) %>%
+  count(Category) %>%
+  mutate(
+    Percentage = (n / sum(n)) * 100,
+    Label = paste0(Category, " (", round(Percentage, 1), "%)")
+  )
+
+p_pie <- ggplot(pie_data, aes(x = 2, y = n, fill = Category)) +
+  geom_bar(stat = "identity", width = 1, color = "white") +
+  coord_polar("y", start = 0) +
+  scale_fill_manual(values = c("Border cell" = "steelblue", "Non-border cell" = "gray90")) +
+  geom_text(aes(label = Label), 
+            position = position_stack(vjust = 0.5), 
+            size = 3, 
+            fontface = "bold") +
+  theme_void() +
+  xlim(0.5, 2.5) + 
+  theme(legend.position = "none")
+
+full_plot <- p_detail + 
+  inset_element(
+    p_pie, 
+    left = 0.6, bottom = 0.6, 
+    right = 1.0,
+    top = 1.0
+  )
+
+ggsave(filename = file.path(qc_dir, "qc_splitratiotolocal.png"), full_plot,
+       width=5, height=5, type = 'cairo')
+```
+
+Figure 2.8: Distribution of SplitRatioToLocal for cells abutting an FOV border. Overlay: proportion of border cells relative to all cells.
+
+2.3
+ Regional-level cell QC
+
+R Code
+
+```
+meta$SBR <- py$SBR
+
+sbr_breaks <- c(-Inf, -1, 0, 1, 2, 3, Inf)
+
+sbr_labels <- c("<= -1", "-1 to 0", "0 to 1", "1 to 2", 
+                "2 to 3", "> 3")
+sbr_labels <- paste0(sbr_labels,
+                     paste0(" (", round(100 * table(cut(log2(meta$SBR), 
+                                breaks = sbr_breaks)) / nrow(meta), 1), "%)"))
+
+manual_colors <- c(
+  "<= -1"   = "#D73027",  # 
+  "-1 to 0" = "#F46D43",  # 
+  "0 to 1"  = "#D9EF8B",  # 
+  "1 to 2"  = "#A6D96A",  # 
+  "2 to 3"  = "#1A9850",  # 
+  "> 3"     = "#006837"   # 
+)
+names(manual_colors) <- sbr_labels
+
+p <- ggplot(data = meta) +
+  geom_point(
+    aes(
+      x = x_slide_mm,
+      y = y_slide_mm,
+      color = cut(log2(SBR), breaks = sbr_breaks, labels = sbr_labels)
+    ),
+    size = 0.001, alpha = 1
+  ) +
+  scale_color_manual(values = manual_colors) +
+  guides(color = guide_legend(
+    override.aes = list(size = 7, alpha = 1) # Sets legend points to size 5 and opaque
+  )) +
+  labs(color = "log2(SBR)") +
+  coord_fixed() +
+  theme_bw()
+
+ggsave(filename = file.path(qc_dir, "qc_xy_sbr.png"), p,
+       width=10, height=10, type = 'cairo')
+```
+
+Figure 2.9: Spatially-smoothed Signal to Background for each cell.
+
+Python Code
+
+```
+import liana as li
+
+li.ut.spatial_neighbors(
+    adata,
+    bandwidth=0.010,
+    cutoff=0.080,
+    kernel='gaussian',
+    set_diag=True,
+    key_added = 'liana',
+    standardize=True
+)
+
+connectivities = adata.obsp['liana_connectivities']
+adata.obsm['counts_neg_spatially_smooth'] = connectivities @ adata.obsm['counts_neg']
+adata.obsm['counts_spatially_smooth'] = connectivities @ adata.X
+smoothed_mean_neg = np.ravel(adata.obsm['counts_neg_spatially_smooth'].mean(axis=1))
+smoothed_mean_target = np.ravel(adata.obsm['counts_spatially_smooth'].mean(axis=1))
+epsilon = 1e-9
+SBR = smoothed_mean_target / (smoothed_mean_neg + epsilon)
+```
+
+2.4
+ Combining Flags
+
+Figure 
+2.10
+ shows the combination of flags and what we are removing and why.
+
+R Code
+
+```
+library(UpSetR)
+meta$cell_ID <- meta$cell_id
+filter_list <- list(
+  `Low SplitRatio` = meta %>%
+    filter(SplitRatioToLocal > 0 & SplitRatioToLocal < results_list[['SplitRatioToLocalThreshold']]) %>%
+    pull(cell_ID),
+  
+  `Low Counts` = meta %>%
+    filter(nCount_RNA < results_list[['counts_min_threshold']]) %>%
+    pull(cell_ID),
+  
+  `High Counts` = meta %>%
+    filter(nCount_RNA > results_list[['counts_max_threshold']]) %>%
+    pull(cell_ID),
+  
+  `Low Features` = meta %>%
+    filter(nFeature_RNA < results_list[['features_min_threshold']]) %>%
+    pull(cell_ID),
+    
+  `High Features` = meta %>%
+    filter(nFeature_RNA > results_list[['features_max_threshold']]) %>%
+    pull(cell_ID), 
+  
+  `Low SBR` = meta %>% 
+    filter(log2(SBR) < 0) %>%
+    pull(cell_ID),
+  
+  `FOV QC` = meta %>% 
+    filter(fovqcflag == 1) %>%
+    pull(cell_ID)
+)
+
+filter_list <- purrr::keep(filter_list, ~ length(.) > 0)
+
+png(file.path(qc_dir, "flagged_cells.png"), 
+    width=10, height=8, res=350, units = "in", type = "cairo")
+  upset(
+  fromList(filter_list),
+  nintersects = 10,
+  order.by = "freq",     
+  nsets = length(filter_list), 
+  text.scale = 1.5)
+dev.off()
+```
+
+Figure 2.10: Combinations of quality filters flagged in this study. Only the 10 most frequent sets are shown for clarity.
+
+2.5
+ Filtering
+
+Record the quality flags in the metadata, filter, and save the filtered dataset.
+
+R Code
+
+```
+qc_masks <- list(
+  LOW_COUNTS = bitwShiftL(1, 0),  # 1
+  HIGH_COUNTS = bitwShiftL(1, 1), # 2
+  LOW_FEAT = bitwShiftL(1, 2),    # 4
+  HIGH_FEAT = bitwShiftL(1, 3),   # 8
+  LOW_SPLIT = bitwShiftL(1, 4),   # 16
+  FOV_QC = bitwShiftL(1, 5),      # 32
+  LOW_SBR = bitwShiftL(1, 6),     # 64 
+  BLANK7 = bitwShiftL(1, 7)       # 128 (not used)
+)
+
+meta <- meta %>%
+  mutate(
+    qc_flag = (
+      # Condition 1
+      (nCount_RNA < results_list[['counts_min_threshold']]) * qc_masks$LOW_COUNTS +
+      
+      # Condition 2
+      (nCount_RNA > results_list[['counts_max_threshold']]) * qc_masks$HIGH_COUNTS +
+      
+      # Condition 3
+      (nFeature_RNA < results_list[['features_min_threshold']]) * qc_masks$LOW_FEAT +
+      
+      # Condition 4
+      (nFeature_RNA > results_list[['features_max_threshold']]) * qc_masks$HIGH_FEAT +
+      
+      # Condition 5
+      (SplitRatioToLocal > 0 & SplitRatioToLocal < results_list[['SplitRatioToLocalThreshold']]) * qc_masks$LOW_SPLIT + 
+      
+      # Condition 6
+      (fovqcflag == 1) * qc_masks$FOV_QC +
+      
+      # Condition 7
+      (log2(SBR) < 0) * qc_masks$LOW_SBR
+      
+    )
+  )
+
+py$adata$obs$qcflag <- meta$qc_flag
+results_list['n_cells_before_qc'] = py$adata$n_obs
+```
+
+Remove some of the intermediate matrices and save the annData to disk.
+
+Python Code
+
+```
+adata.obs['qcflag'] = adata.obs['qcflag'].astype('uint8')
+del adata.obsp['liana_connectivities']
+del adata.obsm['counts_neg_spatially_smooth']
+del adata.obsm['counts_spatially_smooth']
+
+filename = os.path.join(r.analysis_dir, "anndata-1-qc-flagged.h5ad")
+
+adata.write_h5ad(
+  filename,
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+Remove all flagged cells.
+
+Python Code
+
+```
+adata.obs['qcflag'] = adata.obs['qcflag'].astype('uint8')
+
+adata = adata[adata.obs['qcflag']==0, :].copy()
+
+filename = os.path.join(r.analysis_dir, "anndata-1-qc-filtered.h5ad")
+adata.write_h5ad(
+  filename,
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+Save project-level results.
+
+R Code
+
+```
+results_list['n_cells_after_qc'] = py$adata$n_obs
+saveRDS(results_list, results_list_file)
+```
+
+After filtering, we have 344183 (96.8 %) that are ready to analyze.
+
+
+====================
+START OF FILE: references.html
+====================
+
+1. 
+Blampey, Q., Benkirane, H., Bercovici, N.,
+Andre, F. & Cournede, P.-H. Novae: A graph-based foundation model
+for spatial transcriptomics data. 2024.09.09.612009 (2024) doi:
+10.1101/2024.09.09.612009
+.
+
+
+====================
+START OF FILE: resources.html
+====================
+
+Information from Posit on how to use python within Rstudio: 
+https://posit.co/blog/three-ways-to-program-in-python-with-rstudio/
+
+To learn about using R and python in Quarto: 
+https://www.r-bloggers.com/2023/01/combining-r-and-python-with-reticulate-and-quarto/
+
+The specific version of python I used was 3.10.18 using 
+pyenv
+.
+
+
+====================
+START OF FILE: spatial-domains.html
+====================
+
+While cell typing is one of the most useful cell-level labels we can use to organize our data, it can be illuminating to identifying the function regions within the sample based on the local composition of cells. This chapter uses novae
+1
+ to identify function regions within the tissue. Note that this approach does not rely on pre-existing cell type labels.
+
+R code
+
+```
+source("./preamble.R")
+reticulate::source_python("./preamble.py")
+analysis_dir <- file.path(getwd(), "analysis_results")
+input_dir <- file.path(analysis_dir, "input_files")
+output_dir <- file.path(analysis_dir, "output_files")
+analysis_asset_dir <- "./assets/analysis_results"
+qc_dir <- file.path(output_dir, "qc")
+if(!dir.exists(qc_dir)){
+  dir.create(qc_dir, recursive = TRUE)
+}
+
+dom_dir = file.path(output_dir, "domains")
+if(!dir.exists(dom_dir)){
+  dir.create(dom_dir, recursive = TRUE)
+}
+
+results_list_file = file.path(analysis_dir, "results_list.rds")
+if(!file.exists(results_list_file)){
+  results_list <- list()
+  saveRDS(results_list, results_list_file)
+} else {
+  results_list <- readRDS(results_list_file)  
+}
+
+py$analysis_dir <- analysis_dir
+py$dom_dir <- dom_dir
+
+source("./helpers.R")
+```
+
+4.1
+ Model tuning
+
+In the code below, the anndata object is loaded and spatial coordinates are converted. Then a Delaunay graph is generated. Since the pre-trained model is from a composite of platforms, we’ll run the optional fine-tuning procedure. To make this computation more efficient, we’ll specify the 
+fine_tune
+ method to use GPU instead of CPU. After tuning, we’ll computing the representations on the data and assign spatial domains. Finally, we’ll save the results and the tuned model to disk for later.
+
+Note
+
+While most of this analysis uses Pearson Residuals-based normalization results, we do not have the normalization matrix and novae works best with total counts-based normalization. Thus, we’ll let novae run the preprocessing steps.
+
+Python Code
+
+```
+import torch
+import novae
+import igraph
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+
+sc.settings.figdir = r.dom_dir
+# sc.settings.figdir = "/home/rstudio/data/Evelyn/repos/CosMx-Analysis-Scratch-Space/books/the-mwtx-field-guide/analysis_results/output_files/domains"
+torch.set_float32_matmul_precision('high')
+novae.settings.auto_preprocessing = True
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+
+if 'adata' not in dir():
+  adata = ad.read_h5ad(os.path.join(analysis_dir, "anndata-2-leiden.h5ad"))
+
+adata.X = adata.layers['counts'].copy()
+
+# convert spatial from mm to microns
+adata.obsm['spatial_mm'] = adata.obsm['spatial'].copy()
+adata.obsm['spatial_um'] = adata.obsm['spatial_mm']*1000
+adata.obsm['spatial'] = adata.obsm['spatial_um']
+
+# Create a Delaunay graph of the data. 
+novae.spatial_neighbors(adata, radius=100, coord_type='generic')
+
+novae.plot.connectivities(adata)
+plt.gca().invert_yaxis()
+plt.savefig(os.path.join(dom_dir, "connectivity_plot.png"), dpi=300, bbox_inches='tight')
+plt.close()
+
+model1 = novae.Novae.from_pretrained("MICS-Lab/novae-mouse-0")
+```
+
+Figure 
+4.1
+ confirms that a radius of 100 µm produces relatively few isolated cells. If there were many isolated cells within regions, we might consider increasing the radius.
+
+Figure 4.1: Cells with low connectivity (in red).
+
+If you want to fine-tune the model based on your current data, you can run the 
+fine_tune
+ method like so.
+
+Python Code
+
+```
+import time
+start_time = time.time()  # Record the start time
+model1.fine_tune(adata, max_epochs=50, logger=True, accelerator='cpu', num_workers=0)
+end_time = time.time()    # Record the end time
+elapsed_time = end_time - start_time
+print(f"Execution time: {elapsed_time:.4f} seconds")
+
+novae_cells = adata.shape[0]
+novae_fine_tune_seconds = elapsed_time
+```
+
+From the data and the model, we can compute the representations and assign cells on of a varying number of domain levels. When saving domain levels, I like to increment from one or two to a relatively high number and visualize on the tissue where domains split. Let’s save the model in case we ever want to use it later and plot the domain hierarchy.
+
+Python Code
+
+```
+### delete
+import time
+start_time = time.time()  # Record the start time
+model1.fine_tune(adata, max_epochs=20, logger=True, accelerator='cpu', num_workers=0)
+end_time = time.time()    # Record the end time
+elapsed_time = end_time - start_time
+print(f"Execution time: {elapsed_time:.4f} seconds")
+
+novae_cells = adata.shape[0]
+novae_fine_tune_seconds = elapsed_time
+### delete
+
+start_time = time.time()
+model1.compute_representations(adata, zero_shot=False, accelerator='cpu', num_workers=0)
+end_time = time.time()
+elapsed_time = end_time - start_time
+print(f"Execution time: {elapsed_time:.4f} seconds")
+
+novae_compute_representations_seconds = elapsed_time
+
+for i in range(1, 12):
+  model1.assign_domains(adata, i)
+
+model1_dir = os.path.join(dom_dir, "novae_model_one")
+model1.save_pretrained(save_directory=model1_dir)
+
+adata.write_h5ad(
+  os.path.join(analysis_dir, "anndata-3-novae.h5ad"),
+  compression=hdf5plugin.FILTERS["zstd"],
+  compression_opts=hdf5plugin.Zstd(clevel=5).filter_options
+)
+```
+
+R Code
+
+```
+results_list[['novae_cells']] = py$novae_cells
+results_list[['novae_fine_tune_seconds']] = py$novae_fine_tune_seconds
+results_list[['novae_compute_representations_seconds']] = py$novae_compute_representations_seconds
+saveRDS(results_list, results_list_file)
+```
+
+If you find that running the above code in CPU-only mode takes a long time and you have GPUs available with cuda configured, I recommend trying 
+accelerator='cuda'
+. For this dataset with 3.44183^{5} cells using a single L4 GPU, it took 81 minutes to run the fine tuning procedure and 11 minutes to compute representations.
+
+4.2
+ Model Visuals
+
+Plot these novae clusters in XY and UMAP space. As with 
+?sec-processing
+, we’ll make use of the 
+plotDots
+ function after defining colors.
+
+R Code
+
+```
+df <- py$adata$obs %>% 
+  select(starts_with("novae_domains_"))
+
+domain_names <- c()
+for(i in 1:ncol(df)){
+  pick <- which(colnames(df)==paste0('novae_domains_', i))
+  print(pick)
+  domain_names <- c(domain_names, sort(unique(as.character(df[,pick]))))
+}
+domain_names <- unique(domain_names)
+
+set.seed(98103)
+domain_colors <- sample(pals::alphabet2(length(domain_names)))
+names(domain_colors) <- domain_names
+results_list[['novae_model_1_domain_names']] <- names(domain_colors)
+results_list[['novae_model_1_domain_colors']] <- as.character(domain_colors)
+saveRDS(results_list, results_list_file)
+```
+
+R Code
+
+```
+source("./helpers.R")
+for(prefix in colnames(df)){
+  plotDots(py$adata, color_by=prefix,
+              plot_global = TRUE,
+              facet_by_group = FALSE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  directory = dom_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8, 
+                  height = 8,
+                  prefix=prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (µm)"),
+                ylab("Y (µm)"), 
+                coord_fixed(),
+                scale_color_manual(values = domain_colors),
+                guides(color = guide_legend(
+                  title="Spatial Domains",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+}
+```
+
+Domains: 1
+Domains: 2
+Domains: 3
+Domains: 4
+Domains: 5
+Domains: 6
+Domains: 7
+Domains: 8
+Domains: 9
+Domains: 10
+Domains: 11
+
+Let’s focus on the 11 domain solution.
+
+R Code
+
+```
+prefix <- "novae_domains_11"
+plotDots(py$adata, color_by=prefix,
+              plot_global = FALSE,
+              facet_by_group = TRUE,
+              additional_plot_parameters = list(
+                  geom_point_params = list(
+                    size=0.001
+                  ),
+                  directory = dom_dir,
+                  fileType = "png",
+                  dpi = 200,
+                  width = 8, 
+                  height = 8,
+                  prefix=prefix
+                ),
+              additional_ggplot_layers = list(
+                theme_bw(),
+                xlab("X (µm)"),
+                ylab("Y (µm)"), 
+                coord_fixed(),
+                scale_color_manual(values = domain_colors),
+                guides(color = guide_legend(
+                  title="Spatial Domains",
+                  override.aes = list(size = 3) ) )
+              )
+              )
+```
+
+Domain: D960
+Domain: D979
+Domain: D994
+Domain: D998
+Domain: D1002
+Domain: D1006
+Domain: D1007
+Domain: D1008
+Domain: D1010
+Domain: D1011
+Domain: D1012
+
+1. 
+Blampey, Q., Benkirane, H., Bercovici, N., Andre, F. & Cournede, P.-H. Novae: A graph-based foundation model for spatial transcriptomics data. 2024.09.09.612009 (2024) doi:
+10.1101/2024.09.09.612009
+.
