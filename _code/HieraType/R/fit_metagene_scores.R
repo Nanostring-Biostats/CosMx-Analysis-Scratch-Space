@@ -228,7 +228,7 @@ fit_metagene_scores <- function(
     }
     scale(yr)
   }))
-  colnames(yresp_all_mat) <- all_index_markers
+  dimnames(yresp_all_mat) <- list(rownames(counts_matrix), all_index_markers)
 
   #### Precompute lag responses for all unique index markers at once
   Wy_all <- NULL
